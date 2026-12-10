@@ -1,0 +1,85 @@
+// Class names, event names and small browser checks shared by every module.
+
+export const root = document.documentElement;
+
+/** Classes on <html>. */
+export const CLS = {
+  /** Some refraction path is active. */
+  liquid: "lg-liquid",
+  composite: "lg-liquid--composite",
+  gl: "lg-liquid--gl",
+  backdrop: "lg-liquid--backdrop",
+  mirror: "lg-liquid--mirror",
+  /** Lite mode: frosted glass only, no refraction. */
+  lite: "lg-lite",
+  /** The WebGL rim fades out while the page scrolls. */
+  fadeRim: "lg-fade-rim",
+  /** Set while the rim is faded out for a scroll. */
+  scrolling: "lg-scrolling",
+} as const;
+
+/** Events dispatched on document (lite/full/background) or window (shift). */
+export const EVT = {
+  lite: "lg:lite",
+  full: "lg:full",
+  background: "lg:background",
+  /** The page moved without a scroll (the overscroll bounce): redraw in this frame. */
+  shift: "lg:shift",
+} as const;
+
+export function isChromium(): boolean {
+  const brands = (navigator as Navigator & { userAgentData?: { brands: { brand: string }[] } }).userAgentData?.brands;
+  return !!brands?.some((b) => b.brand === "Chromium");
+}
+
+export function isFirefox(): boolean {
+  return /\bFirefox\//.test(navigator.userAgent);
+}
+
+/**
+ * Whether the browser draws with a real GPU: false when WebGL only exists in software
+ * (SwiftShader, llvmpipe, a blocked driver). null when WebGL is off entirely, so it cannot tell.
+ */
+export function hardwareGpu(): boolean | null {
+  try {
+    const canvas = document.createElement("canvas");
+    const any = canvas.getContext("webgl");
+    if (!any) return null;
+    any.getExtension("WEBGL_lose_context")?.loseContext();
+    const gl = document.createElement("canvas").getContext("webgl", { failIfMajorPerformanceCaveat: true });
+    if (!gl) return false;
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    const renderer = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return !/swiftshader|llvmpipe|softpipe|software|basic render|microsoft basic/i.test(renderer);
+  } catch {
+    return null;
+  }
+}
+
+/** Whether this device can create a WebGL context at all. */
+export function glSupported(): boolean {
+  try {
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl");
+    gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    return !!gl;
+  } catch {
+    return false;
+  }
+}
+
+/** The CSS animation running on an element (the background drift), if any. */
+export function cssAnimation(el: Element | null | undefined): CSSAnimation | undefined {
+  return el?.getAnimations().find((a): a is CSSAnimation => a instanceof CSSAnimation);
+}
+
+/** Line a copy's drift animation up with the real background's. */
+export function syncDrift(source: Element | null | undefined, copy: Element) {
+  const a = cssAnimation(source);
+  const b = cssAnimation(copy);
+  if (!a || !b) return;
+  // Same start on the same timeline: identical from then on, even while one is still pending
+  if (a.startTime !== null && a.timeline === b.timeline) b.startTime = a.startTime;
+  else b.currentTime = a.currentTime;
+}

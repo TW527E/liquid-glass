@@ -1,0 +1,517 @@
+/*
+ * @tw527e/liquid-glass — the styles every path needs.
+ *
+ * Tokens are set on :where(:root) so a site overrides them with any selector. Light and dark
+ * follow prefers-color-scheme, with <html data-theme="light|dark"> forcing either.
+ */
+
+/*
+ * The light's position inside each card (light.ts writes it on every .lg-glass).
+ * Not inherited: a change restyles the card alone, not everything inside it.
+ */
+@property --mx {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 30%;
+}
+
+@property --my {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 12%;
+}
+
+:where(:root) {
+  --lg-page: #dfe7f2;
+  --lg-scrim: rgb(255 255 255 / 0.06);
+  --lg-glass: rgb(255 255 255 / 0.38);
+  --lg-glass-clear: rgb(255 255 255 / 0.24);
+  /* The glass colours above as backdrop filters (mix with white m: contrast((1-m)/(1+m))
+     brightness(1+m)), for the far cards' stand-in blur in gl.ts, which may show unpainted */
+  --lg-glass-tone: contrast(0.449) brightness(1.38);
+  --lg-glass-clear-tone: contrast(0.613) brightness(1.24);
+  --lg-glass-solid: #f5f6f9;
+  --lg-edge: rgb(255 255 255 / 0.85);
+  --lg-edge-dim: rgb(255 255 255 / 0.4);
+  --lg-rim: rgb(255 255 255 / 1);
+  --lg-sheen: rgb(255 255 255 / 0.32);
+  --lg-shadow: 0 14px 44px rgb(20 40 80 / 0.16);
+  /* Tint for .lg-glass--tint, and how much of it. Give the colour about the glass's own alpha,
+     or the tinted card turns more opaque than the rest. */
+  --lg-tint: rgb(156 63 20 / 0.4);
+  --lg-tint-amount: 30%;
+  --lg-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :where(:root:not([data-theme="light"])) {
+    --lg-page: #11131b;
+    --lg-scrim: rgb(5 6 12 / 0.3);
+    --lg-glass: rgb(18 18 26 / 0.4);
+    --lg-glass-clear: rgb(18 18 26 / 0.28);
+    --lg-glass-tone: brightness(0.62);
+    --lg-glass-clear-tone: brightness(0.74);
+    --lg-glass-solid: #1b1c24;
+    --lg-edge: rgb(255 255 255 / 0.3);
+    --lg-edge-dim: rgb(255 255 255 / 0.08);
+    --lg-rim: rgb(255 255 255 / 0.65);
+    --lg-sheen: rgb(255 255 255 / 0.1);
+    --lg-shadow: 0 14px 44px rgb(0 0 0 / 0.4);
+  }
+}
+
+:where(:root[data-theme="dark"]) {
+  --lg-page: #11131b;
+  --lg-scrim: rgb(5 6 12 / 0.3);
+  --lg-glass: rgb(18 18 26 / 0.4);
+  --lg-glass-clear: rgb(18 18 26 / 0.28);
+  --lg-glass-tone: brightness(0.62);
+  --lg-glass-clear-tone: brightness(0.74);
+  --lg-glass-solid: #1b1c24;
+  --lg-edge: rgb(255 255 255 / 0.3);
+  --lg-edge-dim: rgb(255 255 255 / 0.08);
+  --lg-rim: rgb(255 255 255 / 0.65);
+  --lg-sheen: rgb(255 255 255 / 0.1);
+  --lg-shadow: 0 14px 44px rgb(0 0 0 / 0.4);
+}
+
+/* The browser's bounce is replaced by overscroll.ts, whose offset the glass can follow */
+html.lg-overscroll,
+html.lg-overscroll body {
+  overscroll-behavior-y: none;
+}
+
+/* ---------- Background ---------- */
+
+/*
+ * Safari 26 draws its floating address bar over the page:
+ * - a fixed element pinned with bottom: 0 sits above the bar, leaving nothing behind it, so the
+ *   height is 100lvh (the bar collapsed) and the background reaches under the bar;
+ * - Safari fills the bar with a pinned fixed element's own background colour, so .lg-bg stays
+ *   transparent and the colour lives on ::before (which Safari ignores).
+ */
+.lg-bg {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 100vh;
+  height: 100lvh;
+  z-index: -1;
+  overflow: hidden;
+}
+
+/* What shows before the image arrives, or if every image fails */
+.lg-bg::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--lg-page);
+}
+
+.lg-bg__img {
+  position: absolute;
+  inset: -4%;
+  width: 108%;
+  height: 108%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.8s var(--lg-ease);
+  /*
+   * A slow drift keeps the refraction alive. Every move re-renders the glass, so it moves three
+   * times a second (150 steps over 50s), under a pixel each time: just as smooth, a fraction of
+   * the work. The copies inside the glass use the same animation to stay aligned.
+   */
+  animation: lg-drift 50s steps(150) infinite alternate;
+  will-change: transform;
+}
+
+.lg-bg__img.is-loaded {
+  opacity: 1;
+}
+
+.lg-bg__scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--lg-scrim);
+  transition: opacity 0.5s var(--lg-ease);
+}
+
+@keyframes lg-drift {
+  from {
+    transform: scale(1.02) translate3d(-1.2%, -0.6%, 0);
+  }
+  to {
+    transform: scale(1.09) translate3d(1.2%, 0.9%, 0);
+  }
+}
+
+/* ---------- Glass ---------- */
+
+.lg-glass {
+  --lg-blur: 14px;
+  position: relative;
+  isolation: isolate;
+  background-color: var(--lg-glass);
+  -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(180%);
+  backdrop-filter: blur(var(--lg-blur)) saturate(180%);
+  box-shadow:
+    var(--lg-shadow),
+    inset 0 1px 0 var(--lg-edge),
+    inset 0 -1px 0 var(--lg-edge-dim);
+}
+
+/* Clear glass: a light blur, so the background and the refraction show */
+.lg-glass--clear {
+  --lg-blur: 4px;
+  background-color: var(--lg-glass-clear);
+}
+
+/* Tinted glass. It covers the refracting rim too: the rim sits under the card colour. */
+.lg-glass--tint {
+  --lg-tint-base: var(--lg-glass);
+  background-color: color-mix(in srgb, var(--lg-tint-base), var(--lg-tint) var(--lg-tint-amount));
+}
+
+.lg-glass--clear.lg-glass--tint {
+  --lg-tint-base: var(--lg-glass-clear);
+}
+
+/* The highlights live on ::before / ::after and take the light's position from the card */
+.lg-glass::before,
+.lg-glass::after {
+  --mx: inherit;
+  --my: inherit;
+}
+
+/* Rim highlight: a bright edge following the light, over a stroke lit from above */
+.lg-glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  padding: 1.5px;
+  pointer-events: none;
+  background:
+    radial-gradient(260px circle at var(--mx) var(--my), var(--lg-rim), transparent 70%),
+    linear-gradient(160deg, var(--lg-edge), var(--lg-edge-dim) 38%, var(--lg-edge-dim) 62%, var(--lg-edge));
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+}
+
+/* Surface sheen */
+.lg-glass::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(520px circle at var(--mx) var(--my), var(--lg-sheen), transparent 65%);
+}
+
+/* ---------- Refraction (data-refract-ready is set once a card's layers exist) ---------- */
+
+/* SVG fallback, Chromium: backdrop-filter references the filter */
+.lg-liquid--backdrop .lg-glass[data-refract-ready] {
+  -webkit-backdrop-filter: var(--lg-refract) blur(var(--lg-blur)) saturate(180%);
+  backdrop-filter: var(--lg-refract) blur(var(--lg-blur)) saturate(180%);
+}
+
+/* Every other path draws the card's own glass: no backdrop-filter */
+.lg-liquid:not(.lg-liquid--backdrop) .lg-glass[data-refract-ready] {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.lg-refract {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+  /* The copy covers the card's own colour, so it is laid over the copy again */
+  background-color: inherit;
+  /* A layer of its own: text, buttons and the cursor repainting never re-run the filter in Safari */
+  will-change: transform;
+}
+
+.lg-refract::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-color: inherit;
+}
+
+.lg-glass[data-refract-ready] > .lg-refract {
+  display: block;
+}
+
+/* gl.ts: a card more than a screen away has no glass layers of its own. The browser's backdrop
+   blur stands in, should the card scroll in before the script catches up (a busy main thread).
+   Then the card's own colour has often not been painted yet either, so the blur carries it. */
+.lg-glass[data-refract-ready][data-lg-far] > .lg-refract {
+  display: none;
+}
+
+.lg-liquid:not(.lg-liquid--backdrop) .lg-glass[data-refract-ready][data-lg-far] {
+  -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-tone);
+  backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-tone);
+}
+
+.lg-liquid:not(.lg-liquid--backdrop) .lg-glass--clear[data-refract-ready][data-lg-far] {
+  -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-clear-tone);
+  backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-clear-tone);
+}
+
+/* gl.ts puts a position: fixed frost inside; will-change: transform would pin it to this box */
+.lg-refract--gl {
+  will-change: auto;
+}
+
+
+/* WebGL rim canvas: full width; gl.ts sets top and height to the rows near the viewport */
+.lg-refract__canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  transition: opacity 0.3s var(--lg-ease);
+}
+
+/* Where frames drop (or with fadeOnScroll) the rim fades out while scrolling (gl.ts) */
+.lg-scrolling .lg-refract:not([data-opaque]) > .lg-refract__canvas {
+  opacity: 0;
+  transition-duration: 0.12s;
+}
+
+/* Pre-blurred background. gl.ts gives it the size of .lg-bg and shifts it onto the background,
+   in the same frame as the rim canvas; image and drift are exactly as .lg-bg */
+.lg-frost {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+}
+
+/* The copy fades in with the background, on a wrapper: Safari never paints a will-change image
+   layer that starts at opacity 0 when a transition then fades it in (the frost stayed dark). */
+.lg-frost__fade {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 0.8s var(--lg-ease);
+}
+
+.lg-frost__fade.is-loaded {
+  opacity: 1;
+}
+
+.lg-frost__img {
+  position: absolute;
+  inset: -4%;
+  width: 108%;
+  height: 108%;
+  object-fit: cover;
+  animation: lg-drift 50s steps(150) infinite alternate;
+  will-change: transform;
+}
+
+/* gl.ts: the frost's one composited layer, sized and drifted by script (see Pane) */
+.lg-frost__drift {
+  position: absolute;
+  overflow: hidden;
+  will-change: transform;
+}
+
+/* gl.ts: the image inside it, placed by script, not animated itself */
+.lg-frost__still {
+  position: absolute;
+  max-width: none;
+  object-fit: cover;
+}
+
+/* gl.ts: tells whether position: fixed is relative to the viewport here */
+.lg-frost__probe {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+}
+
+.lg-frost__scrim {
+  position: absolute;
+  inset: 0;
+}
+
+/* Compositor glass (composite.ts). Each layer is twice the card's width: the card on the left,
+   the displacement map on the right, where the filter's feOffset picks it up. The box clips
+   the right half away. */
+.lg-cg__layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 200%;
+}
+
+.lg-cg__view {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 50%;
+  overflow: hidden;
+}
+
+/* A copy of the background at its own size; a scroll-driven animation holds it in place */
+.lg-cg__track {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  background-color: var(--lg-page);
+  will-change: transform;
+}
+
+.lg-cg__map {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 50%;
+  height: 100%;
+}
+
+.lg-cg__map:not([src]) {
+  display: none;
+}
+
+/* The sharp copy only shows in the band (mask drawn by composite.ts) */
+.lg-cg__sharp {
+  -webkit-mask-size: 50% 100%;
+  mask-size: 50% 100%;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+
+.lg-cg__scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--lg-scrim);
+  transition: opacity 0.5s var(--lg-ease);
+}
+
+.lg-cg__spec {
+  position: absolute;
+  inset: 0;
+  background-size: 100% 100%;
+  mix-blend-mode: plus-lighter;
+}
+
+/* A margin larger than the card, so the blurred edge falls where it is clipped. Blur and
+   refraction happen in the SVG filter; this only saturates */
+.lg-refract__box {
+  position: absolute;
+  top: -40px;
+  left: -40px;
+  overflow: hidden;
+  filter: saturate(180%);
+}
+
+.lg-refract__page {
+  fill: var(--lg-page);
+}
+
+.lg-refract__img {
+  opacity: 0;
+  transition: opacity 0.8s var(--lg-ease);
+  /* Percentages relative to the image's own box and centre, as .lg-bg__img */
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: lg-drift 50s steps(150) infinite alternate;
+}
+
+.lg-refract__img.is-loaded {
+  opacity: 1;
+}
+
+.lg-refract__scrim {
+  fill: var(--lg-scrim);
+}
+
+/* Lite mode (perf.ts): back to plain frosted glass underneath first, then fade the copy out,
+   so nothing flashes */
+.lg-lite.lg-liquid .lg-glass[data-refract-ready] {
+  -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(180%);
+  backdrop-filter: blur(var(--lg-blur)) saturate(180%);
+}
+
+.lg-lite .lg-glass > .lg-refract {
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 0.6s var(--lg-ease),
+    visibility 0s 0.6s;
+}
+
+/* Phones: frosted glass throughout */
+@media (max-width: 959px) {
+  .lg-glass--clear {
+    --lg-blur: 12px;
+    background-color: var(--lg-glass);
+  }
+
+  .lg-glass--clear.lg-glass--tint {
+    --lg-tint-base: var(--lg-glass);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lg-bg__img,
+  .lg-frost__img,
+  .lg-refract__img {
+    animation: none;
+  }
+}
+
+/* Asked for less transparency: solid cards */
+@media (prefers-reduced-transparency: reduce) {
+  .lg-glass,
+  .lg-glass--clear,
+  .lg-liquid .lg-glass[data-refract-ready],
+  .lg-lite.lg-liquid .lg-glass[data-refract-ready] {
+    background-color: var(--lg-glass-solid);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .lg-glass::after,
+  .lg-refract {
+    display: none !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .lg-glass {
+    background-color: var(--lg-glass-solid);
+  }
+}
+
+/* The <svg> holding the fallback's filters */
+.lg-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}

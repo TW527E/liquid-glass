@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Liquid Glass Demo</title>
+  <link rel="stylesheet" href="../dist/liquid-glass.css" />
+  <style>
+    :root { color-scheme: light dark; --text: #14161c; --muted: rgb(20 22 28 / .7); }
+    :root[data-theme="dark"] { --text: #f5f2ee; --muted: rgb(245 242 238 / .72); }
+    body { margin: 0; font: 16px/1.6 "Noto Sans TC", system-ui, sans-serif; color: var(--text); }
+    .page { position: relative; max-width: 1080px; margin: 0 auto; padding: 48px 24px 96px; display: grid; gap: 24px; }
+    .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 24px; }
+    .card { border-radius: 28px; padding: 28px; min-height: 150px; }
+    .card h2 { margin: 0 0 6px; font-size: 20px; }
+    .card p { margin: 0; color: var(--muted); font-size: 14px; }
+    .hero { min-height: 220px; display: grid; align-content: end; }
+    .hero h1 { margin: 0; font: 600 44px/1.1 Georgia, "Noto Serif TC", serif; letter-spacing: -.01em; }
+    .pill { justify-self: start; border-radius: 999px; padding: 10px 20px; font-weight: 600; }
+    code { font-size: 12px; opacity: .75; }
+    .warm { --lg-tint: rgb(163 80 43 / .42); }
+    .pink { --lg-tint: rgb(196 64 120 / .42); }
+    .sky { --lg-tint: rgb(40 110 200 / .42); }
+    .strong { --lg-tint-amount: 55%; }
+  </style>
+</head>
+<body>
+  <div class="lg-bg" aria-hidden="true"><img class="lg-bg__img" alt="" /><div class="lg-bg__scrim"></div></div>
+  <main class="page">
+    <section class="card hero lg-glass" data-lg-refract>
+      <h1>Liquid Glass</h1>
+      <p>WebGL 邊緣折射 · 共用 context · <span id="mode"></span></p>
+    </section>
+    <div class="row">
+      <section class="card lg-glass" data-lg-refract><h2>預設玻璃</h2><p>中性，跟 tw527e.zip 一樣</p><code>.lg-glass</code></section>
+      <section class="card lg-glass lg-glass--clear" data-lg-refract><h2>清透玻璃</h2><p>模糊較輕，背景與折射更明顯</p><code>.lg-glass--clear</code></section>
+      <section class="card lg-glass lg-glass--tint warm" data-lg-refract><h2>暖色 tint</h2><p>主題色 30%</p><code>.lg-glass--tint</code></section>
+    </div>
+    <div class="row">
+      <section class="card lg-glass lg-glass--tint pink" data-lg-refract><h2>粉色 tint</h2><p>30%</p></section>
+      <section class="card lg-glass lg-glass--tint sky strong" data-lg-refract><h2>藍色 tint</h2><p>55%，較濃</p></section>
+      <section class="card lg-glass lg-glass--clear lg-glass--tint warm" data-lg-refract><h2>清透 + tint</h2><p>清透玻璃加主題色</p></section>
+    </div>
+    <span class="pill lg-glass lg-glass--tint warm strong">小元件也能染色</span>
+  </main>
+  <script type="module">
+    import { createLiquidGlass, preload, showBackground } from "../dist/liquid-glass.js";
+    const theme = new URLSearchParams(location.search).get("theme");
+    if (theme) document.documentElement.dataset.theme = theme;
+    const glass = createLiquidGlass({ maps: "../maps/", overscroll: ".page" });
+    document.getElementById("mode").textContent = `mode: ${glass.mode}`;
+    const img = document.querySelector(".lg-bg__img");
+    preload("bg.webp").then((src) => showBackground(img, src));
+  </script>
+</body>
+</html>

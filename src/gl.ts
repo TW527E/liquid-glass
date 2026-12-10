@@ -1,0 +1,1229 @@
+// WebGL glass: refraction, dispersion and the rim highlight (without WebGL, svg.ts takes over).
+//
+// Behind the glass there is only the background image, so the page never has to be captured:
+// the image itself goes to the GPU. Each card has two layers:
+// - Frost: a pre-blurred copy of the background inside the card, clipped with clip-path. Where
+//   it can, it is position: fixed over the card's column, so the compositor keeps it on the
+//   (fixed) background by itself, even while the main thread is busy and the page scrolls
+//   (Safari scrolls on its own thread). It drifts as the background does. Under a transformed
+//   ancestor it falls back to being moved with the card every frame.
+// - Rim: a canvas in the card that only holds the refracting band along the edge; the middle
+//   is transparent. It holds the band's sharp share and highlight only: the frost share comes
+//   from the frost layer underneath, so the canvas fades to nothing on its inner side, and a
+//   canvas that is a frame (or a stalled main thread) behind never leaves a seam against the
+//   frost. At worst the sharp refraction in the band shows a moment late.
+// Cards carry no backdrop-filter, so text, highlights and the cursor never re-run the glass.
+// The drift, fade-in and light/dark scrim are read from the background element so they match.
+//
+// Unlike tw527e.zip's original, every card is drawn by ONE
+// shared WebGL context and copied into the card's own 2D canvas. Browsers cap live WebGL contexts at about 16, which a blog page full
+// of cards would exceed; the shared context also uploads the background once instead of once per
+// card. Each card's canvas only covers the part of the card near the viewport, so a very tall
+// article card never asks for a canvas larger than the GPU allows. The loop stops when nothing
+// moves and wakes on scroll, resize, animations, theme changes and the drift's next step.
+
+import { BAND, CHROMA, CURVATURE, EDGE, IOR, LIGHT_ANGLE, SATURATE, SPECULAR, SPECULAR_WIDTH, STRENGTH } from "./optics";
+import { CLS, cssAnimation, EVT, root } from "./env";
+
+/** Highest canvas resolution multiplier. */
+const MAX_DPR = 2;
+/** On phones, the rim fades back in this long after scrolling stops (ms). */
+const SCROLL_IDLE = 140;
+/** Frames in a row with nothing to draw before the loop goes to sleep. */
+const QUIET_FRAMES = 3;
+/** While asleep, look once in a while anyway, for changes no event announces (ms). */
+const IDLE_POLL = 500;
+/** How far beyond the viewport a card's rim canvas reaches, as a share of the viewport height. */
+const OVERDRAW = 0.25;
+/** Resource budgets; exceeding them falls back to CSS frosted glass. */
+const MAX_FROST_DIM = 2048;
+const MAX_FROST_PIXELS = 2_097_152;
+const MAX_SHARP_DIM = 2560;
+const MAX_SHARP_PIXELS = 4_194_304;
+const MAX_CANVAS_DIM = 4096;
+const MAX_CANVAS_PIXELS = 4_194_304;
+const MAX_FROST_LAYER_PIXELS = 16_000_000;
+const MAX_BLUR_PX = 64;
+const MAX_BLUR_VARIANTS = 8;
+const MAX_CARDS = 64;
+
+function fitBudget(w: number, h: number, maxDim: number, maxPixels: number): [number, number, number] {
+  let scale = 1;
+  if (w > maxDim || h > maxDim) scale = Math.max(scale, w / maxDim, h / maxDim);
+  if ((w / scale) * (h / scale) > maxPixels) scale = Math.max(scale, Math.sqrt((w * h) / maxPixels));
+  return [Math.max(1, Math.round(w / scale)), Math.max(1, Math.round(h / scale)), scale];
+}
+
+type RGBA = [number, number, number, number];
+
+const VERT = `
+attribute vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+`;
+
+/** The rim. Colours arrive saturated already (baked into the blur, page and scrim done in JS); the middle is transparent. */
+const RIM = `
+precision highp float;
+uniform sampler2D uSharp;
+uniform sampler2D uBlur;
+uniform vec2 uCanvas;   // canvas pixels
+uniform float uDpr;
+uniform vec2 uOffset;   // the canvas's top-left inside the card (canvas pixels)
+uniform vec2 uSize;     // card size (CSS px)
+uniform float uRadius;
+uniform vec2 uOrigin;   // card's top-left on screen
+uniform vec3 uU;        // screen → background image coordinates
+uniform vec3 uV;
+uniform vec3 uPage;     // colour under the image before it loads
+uniform vec4 uScrim;    // scrim over the background (a already × opacity)
+uniform float uImgAlpha;
+uniform float uOpaque;  // 1 = draw the middle too (frost layer not aligned yet)
+uniform float uBand;
+uniform float uStrength;
+uniform float uChroma;
+uniform float uEdge;
+uniform float uSpec;
+uniform vec2 uLight;
+
+const float K = ${CURVATURE.toFixed(1)};
+const float IOR = ${IOR.toFixed(3)};
+const float SAT = ${SATURATE.toFixed(2)};
+
+vec2 toUv(vec2 p) { vec3 h = vec3(p, 1.0); return vec2(dot(uU, h), dot(uV, h)); }
+
+vec3 saturate(vec3 c) {
+  float lum = dot(c, vec3(0.213, 0.715, 0.072));
+  return lum + (c - lum) * SAT;
+}
+
+// How far light bends at t into the band (0 = outermost, 1 = inner side); 1 at the edge
+float bend(float t) {
+  t = clamp(t, 0.0, 0.9999);
+  float a = pow(1.0 - t, K);
+  float slope = pow(1.0 - t, K - 1.0) * pow(max(1.0 - a, 1e-6), 1.0 / K - 1.0);
+  float theta = atan(slope);
+  float b = tan(theta - asin(sin(theta) / IOR));
+  float top = tan(1.5707963 - asin(1.0 / IOR));
+  return clamp(b / top, 0.0, 1.0);
+}
+
+void main() {
+  vec2 p = (vec2(gl_FragCoord.x, uCanvas.y - gl_FragCoord.y) + uOffset) / uDpr;
+  vec2 c = p - uSize * 0.5;
+  vec2 q = abs(c) - (uSize * 0.5 - uRadius);
+  vec2 o = max(q, 0.0);
+  float outside = length(o);
+  float depth = -(outside + min(max(q.x, q.y), 0.0) - uRadius);
+  // Inside the band the frost layer draws; nothing to do here
+  float alpha = max(uOpaque, 1.0 - smoothstep(uBand - 6.0, uBand, depth));
+  bool whole = uOpaque > 0.5;
+  if (alpha <= 0.0) {
+    gl_FragColor = vec4(0.0);
+    return;
+  }
+  vec2 n = outside > 0.0 ? o / outside : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+  n *= vec2(c.x < 0.0 ? -1.0 : 1.0, c.y < 0.0 ? -1.0 : 1.0);
+
+  float k = depth < uBand ? bend(depth / uBand) : 0.0;
+  vec2 at = uOrigin + p;
+  vec2 shift = n * k * uStrength;
+  // Clearer towards the edge
+  float frost = mix(1.0 - uEdge, 1.0, smoothstep(0.0, uBand, depth));
+  vec3 col = vec3(0.0);
+  for (int i = 0; i < 3; i++) {
+    vec2 uv = toUv(at - shift * (1.0 + uChroma * float(i) * 0.5));
+    vec3 sharp = saturate(texture2D(uSharp, uv).rgb);
+    vec3 s = whole ? mix(sharp, texture2D(uBlur, uv).rgb, frost) : sharp;
+    if (i == 0) col.r = s.r; else if (i == 1) col.g = s.g; else col.b = s.b;
+  }
+  col = mix(uPage, col, uImgAlpha);
+  col = mix(col, uScrim.rgb, uScrim.a);
+
+  float d = max(depth, 0.0);
+  float crisp = max(0.0, 1.0 - d / ${SPECULAR_WIDTH.toFixed(2)});
+  float glow = max(0.0, 1.0 - d / ${(SPECULAR_WIDTH * 5).toFixed(2)});
+  float rim = uSpec * (crisp * crisp + 0.3 * glow * glow);
+  float facing = dot(n, uLight);
+  float shade = 0.12 + 0.88 * (facing > 0.0 ? facing : -0.4 * facing);
+  float light = min(1.0, rim * shade);
+
+  if (whole) {
+    col += light;
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0) * alpha, alpha);
+    return;
+  }
+  // Over the frost layer, which supplies the frost share itself (unshifted): the canvas holds the
+  // sharp share only, so it fades out to nothing on the inner side. The frost layer stays on the
+  // background through the compositor while the canvas waits for a frame; with no frost of its own
+  // the canvas cannot leave a seam there. The highlight goes over both, towards white.
+  float own = (1.0 - frost) * alpha;
+  float a = 1.0 - (1.0 - light) * (1.0 - own);
+  gl_FragColor = vec4((1.0 - light) * own * clamp(col, 0.0, 1.0) + light, a);
+}
+`;
+
+/** Gaussian blur in two passes (horizontal, vertical); the second also saturates. */
+const GAUSS = `
+precision highp float;
+uniform sampler2D uSrc;
+uniform vec2 uSize;
+uniform vec2 uDir;
+uniform float uSigma;
+uniform float uSat;
+uniform float uFlip;
+void main() {
+  vec2 uv = gl_FragCoord.xy / uSize;
+  if (uFlip > 0.5) uv.y = 1.0 - uv.y;
+  vec4 sum = vec4(0.0);
+  float total = 0.0;
+  for (int i = -24; i <= 24; i++) {
+    float x = float(i);
+    if (abs(x) > uSigma * 3.0) continue;
+    float w = exp(-x * x / (2.0 * uSigma * uSigma));
+    sum += texture2D(uSrc, uv + uDir * x / uSize) * w;
+    total += w;
+  }
+  vec3 c = sum.rgb / total;
+  float lum = dot(c, vec3(0.213, 0.715, 0.072));
+  gl_FragColor = vec4(lum + (c - lum) * uSat, 1.0);
+}
+`;
+
+/** The background prepared once per image and shared by every card. */
+interface Source {
+  key: string;
+  sharp: HTMLCanvasElement;
+  /** Per blur radius: blurred, saturated image. The frost layer uses the URL, the rim the canvas. */
+  frost: Map<number, { canvas: HTMLCanvasElement; url: string }>;
+}
+
+/** What maps screen coordinates to the background image, read once per frame. */
+interface Scene {
+  key: string;
+  u: [number, number, number];
+  v: [number, number, number];
+  /** Saturated already. */
+  page: RGBA;
+  scrim: RGBA;
+  imgAlpha: number;
+  imgLoaded: boolean;
+  /** The background container's box on screen: the frost copies it. */
+  bg: { left: number; top: number; width: number; height: number };
+  /** The background image's own box on screen, before the drift. */
+  img: { left: number; top: number; width: number; height: number };
+  /**
+   * The browser's own overscroll bounce (Safari): the whole page, fixed elements included, is
+   * drawn this far off, but fixed elements still report their unbounced place. Add it to a fixed
+   * element's box to get where it shows; position: fixed itself needs none.
+   */
+  over: { x: number; y: number };
+  source: Source | null;
+}
+
+const probe = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+const colors = new Map<string, RGBA>();
+/** Any CSS colour → RGBA in 0–1. */
+function parseColor(css: string): RGBA {
+  let hit = colors.get(css);
+  if (hit) return hit;
+  hit = [0, 0, 0, 0];
+  if (probe) {
+    probe.clearRect(0, 0, 1, 1);
+    probe.fillStyle = css;
+    probe.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = probe.getImageData(0, 0, 1, 1).data;
+    hit = [r / 255, g / 255, b / 255, a / 255];
+  }
+  colors.set(css, hit);
+  return hit;
+}
+
+function saturate([r, g, b, a]: RGBA): RGBA {
+  const lum = 0.213 * r + 0.715 * g + 0.072 * b;
+  const s = (x: number) => Math.min(1, Math.max(0, lum + (x - lum) * SATURATE));
+  return [s(r), s(g), s(b), a];
+}
+
+const css = ([r, g, b, a]: RGBA) => `rgb(${r * 255} ${g * 255} ${b * 255} / ${a})`;
+
+function compile(gl: WebGLRenderingContext, frag: string) {
+  const program = gl.createProgram()!;
+  for (const [type, src] of [
+    [gl.VERTEX_SHADER, VERT],
+    [gl.FRAGMENT_SHADER, frag],
+  ] as const) {
+    const shader = gl.createShader(type)!;
+    gl.shaderSource(shader, src);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? "shader");
+    gl.attachShader(program, shader);
+  }
+  gl.bindAttribLocation(program, 0, "aPos");
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? "link");
+  return program;
+}
+
+/** One triangle covering the viewport. */
+function fullscreen(gl: WebGLRenderingContext) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+}
+
+function texture(gl: WebGLRenderingContext, src: TexImageSource | null, w = 0, h = 0) {
+  const tex = gl.createTexture()!;
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  if (src) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  return tex;
+}
+
+export type BakeResult = { ok: true; canvas: HTMLCanvasElement } | { ok: false; reason: "tainted" | "unavailable" };
+
+/** Blur and saturate a downscaled background into a 2D canvas, with a throwaway WebGL context. */
+function bake(small: HTMLCanvasElement, sigma: number): BakeResult {
+  const w = small.width;
+  const h = small.height;
+  const glCanvas = document.createElement("canvas");
+  glCanvas.width = w;
+  glCanvas.height = h;
+  const gl = glCanvas.getContext("webgl", { alpha: false, antialias: false });
+  if (!gl) return { ok: false, reason: "unavailable" };
+  try {
+    const program = compile(gl, GAUSS);
+    fullscreen(gl);
+    gl.useProgram(program);
+    const u = (name: string) => gl.getUniformLocation(program, name);
+    gl.uniform1i(u("uSrc"), 0);
+    gl.uniform2f(u("uSize"), w, h);
+    gl.uniform1f(u("uSigma"), sigma);
+    gl.viewport(0, 0, w, h);
+    const input = texture(gl, small);
+    const tmp = texture(gl, null, w, h);
+    const fbo = gl.createFramebuffer();
+    // Horizontal: into the temporary texture
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tmp, 0);
+    gl.bindTexture(gl.TEXTURE_2D, input);
+    gl.uniform2f(u("uDir"), 1, 0);
+    gl.uniform1f(u("uSat"), 1);
+    gl.uniform1f(u("uFlip"), 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // Vertical: onto the canvas, saturating. WebGL runs bottom-up, so flip while drawing
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, tmp);
+    gl.uniform2f(u("uDir"), 0, 1);
+    gl.uniform1f(u("uSat"), SATURATE);
+    gl.uniform1f(u("uFlip"), 1);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const out = document.createElement("canvas");
+    out.width = w;
+    out.height = h;
+    // Copy in the same task, while the WebGL drawing buffer still holds the image
+    out.getContext("2d")!.drawImage(glCanvas, 0, 0);
+    return { ok: true, canvas: out };
+  } catch (e) {
+    const isSecurity = e instanceof DOMException && e.name === "SecurityError";
+    return { ok: false, reason: isSecurity ? "tainted" : "unavailable" };
+  } finally {
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+  }
+}
+
+/** Internal frost baker that distinguishes SecurityError (taint) from transient WebGL unavailability. */
+export function bakeFrostChecked(img: HTMLImageElement, blur: number): BakeResult {
+  if (!img.naturalWidth || !img.naturalHeight || !img.offsetWidth || !img.offsetHeight) {
+    return { ok: false, reason: "unavailable" };
+  }
+  const clamped = Math.min(Math.max(blur, 0), MAX_BLUR_PX);
+  /** CSS px per image pixel (after object-fit: cover). */
+  const cover = Math.max(img.offsetWidth / img.naturalWidth, img.offsetHeight / img.naturalHeight);
+  const sigmaImg = Math.max(clamped, 1) / cover;
+  const f = Math.max(1, sigmaImg / 3);
+  const [sw, sh, extra] = fitBudget(img.naturalWidth / f, img.naturalHeight / f, MAX_FROST_DIM, MAX_FROST_PIXELS);
+  try {
+    const small = document.createElement("canvas");
+    small.width = sw;
+    small.height = sh;
+    small.getContext("2d")!.drawImage(img, 0, 0, sw, sh);
+    return bake(small, Math.max(sigmaImg / (f * extra), 0.5));
+  } catch (e) {
+    const isSecurity = e instanceof DOMException && e.name === "SecurityError";
+    return { ok: false, reason: isSecurity ? "tainted" : "unavailable" };
+  }
+}
+
+/**
+ * The frost: the background image blurred by blur CSS px (as laid out, after object-fit: cover)
+ * and saturated. Shrinks until the blur radius is about 3 pixels, then blurs that small image.
+ */
+export function bakeFrost(img: HTMLImageElement, blur: number): HTMLCanvasElement | null {
+  const res = bakeFrostChecked(img, blur);
+  return res.ok ? res.canvas : null;
+}
+
+/** matrix(a, b, c, d, e, f) of a CSS transform. */
+function matrixOf(value: string): [number, number, number, number, number, number] {
+  const m = value.match(/matrix\(([^)]+)\)/);
+  if (!m) return [1, 0, 0, 1, 0, 0];
+  const v = m[1].split(",").map(Number);
+  return [v[0], v[1], v[2], v[3], v[4], v[5]];
+}
+
+/** The shared context: draws one card at a time and hands back the canvas to copy from. */
+class Renderer {
+  readonly canvas = document.createElement("canvas");
+  gl: WebGLRenderingContext | null;
+  private program: WebGLProgram | null = null;
+  private loc = new Map<string, WebGLUniformLocation | null>();
+  private sharp: WebGLTexture | null = null;
+  private sharpKey = "";
+  private blurs = new Map<string, WebGLTexture>();
+  maxTex = MAX_CANVAS_DIM;
+  lost = false;
+
+  constructor(onLost: () => void, onRestored: () => void) {
+    this.gl = this.canvas.getContext("webgl", { antialias: false });
+    this.canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      this.lost = true;
+      onLost();
+    });
+    this.canvas.addEventListener("webglcontextrestored", () => {
+      this.lost = false;
+      this.reset();
+      onRestored();
+    });
+    this.reset();
+  }
+
+  private reset() {
+    const gl = this.gl;
+    if (!gl) return;
+    this.maxTex = Math.min(MAX_CANVAS_DIM, (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || MAX_CANVAS_DIM);
+    this.program = compile(gl, RIM);
+    fullscreen(gl);
+    this.loc.clear();
+    this.sharp = null;
+    this.sharpKey = "";
+    this.blurs.clear();
+  }
+
+  u(name: string) {
+    if (!this.loc.has(name)) this.loc.set(name, this.gl!.getUniformLocation(this.program!, name));
+    return this.loc.get(name) ?? null;
+  }
+
+  /** Bind the textures for this background and blur radius, uploading them the first time. */
+  bind(source: Source | null, blurPx: number): "ok" | "none" | "tainted" {
+    const gl = this.gl!;
+    if (!source) return "none";
+    const frost = source.frost.get(blurPx);
+    if (!frost) return "none";
+    try {
+      if (this.sharpKey !== source.key) {
+        if (this.sharp) gl.deleteTexture(this.sharp);
+        for (const tex of this.blurs.values()) gl.deleteTexture(tex);
+        this.blurs.clear();
+        this.sharp = texture(gl, source.sharp);
+        this.sharpKey = source.key;
+      }
+      let blur = this.blurs.get(`${blurPx}`);
+      if (!blur) {
+        blur = texture(gl, frost.canvas);
+        this.blurs.set(`${blurPx}`, blur);
+      }
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.sharp);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, blur);
+      return "ok";
+    } catch {
+      if (this.sharp) gl.deleteTexture(this.sharp);
+      for (const tex of this.blurs.values()) gl.deleteTexture(tex);
+      this.sharp = null;
+      this.sharpKey = "";
+      this.blurs.clear();
+      return "tainted";
+    }
+  }
+
+  /** Make room for w × h; grows only, so cards of different sizes do not reallocate every frame. */
+  fit(w: number, h: number) {
+    const c = this.canvas;
+    const nw = Math.min(this.maxTex, Math.ceil(w / 256) * 256);
+    const nh = Math.min(this.maxTex, Math.ceil(h / 256) * 256);
+    if (c.width < w || c.height < h) {
+      c.width = Math.max(c.width, nw);
+      c.height = Math.max(c.height, nh);
+    }
+  }
+
+  use() {
+    this.gl!.useProgram(this.program);
+  }
+
+  destroy() {
+    this.gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    this.gl = null;
+  }
+}
+
+/** One card's two layers. */
+/** Room around the frost copy for the drift to move it in, as a share of the image box. */
+const DRIFT_MARGIN = 0.06;
+
+/**
+ * The background's drift keyframes for a copy on an element of another size: translate
+ * percentages (of the image box, w × h) become px. Null if there is nothing to copy.
+ */
+function driftFrames(anim: Animation, w: number, h: number): Keyframe[] | null {
+  const effect = anim.effect;
+  if (!(effect instanceof KeyframeEffect)) return null;
+  const px = (v: string, size: number) => (v.trim().endsWith("%") ? `${(parseFloat(v) / 100) * size}px` : v.trim());
+  const frames = effect.getKeyframes().map((k) => {
+    const frame: Keyframe = { offset: k.offset, easing: k.easing };
+    if (typeof k.transform === "string") {
+      frame.transform = k.transform.replace(/translate(3d|X|Y)?\(([^)]*)\)/g, (_m, kind: string | undefined, args: string) => {
+        const parts = args.split(",");
+        if (kind === "X") return `translateX(${px(parts[0], w)})`;
+        if (kind === "Y") return `translateY(${px(parts[0], h)})`;
+        return `translate${kind ?? ""}(${parts.map((a, i) => (i === 0 ? px(a, w) : i === 1 ? px(a, h) : a.trim())).join(", ")})`;
+      });
+    }
+    return frame;
+  });
+  return frames.some((f) => f.transform) ? frames : null;
+}
+
+/**
+ * How far the browser's own overscroll bounce has moved the page (Safari reports a scroll
+ * position past either end while it bounces).
+ */
+function overscroll(): { x: number; y: number } {
+  const el = document.documentElement;
+  const past = (pos: number, max: number) => (pos < 0 ? -pos : pos > max ? max - pos : 0);
+  return {
+    x: past(window.scrollX, Math.max(0, el.scrollWidth - el.clientWidth)),
+    y: past(window.scrollY, Math.max(0, el.scrollHeight - el.clientHeight)),
+  };
+}
+
+/** Run a copy of an animation in step with it (as syncDrift, for any animation). */
+function syncAnimation(source: Animation, copy: Animation) {
+  if (source.startTime !== null && source.timeline === copy.timeline) copy.startTime = source.startTime;
+  else copy.currentTime = source.currentTime;
+}
+
+class Pane {
+  readonly box: HTMLDivElement;
+  /**
+   * The frost's window. Where it can, it is position: fixed over the card's column, so the
+   * compositor keeps it on the (fixed) background on its own, even while the page's main thread
+   * is busy; the box's clip-path cuts it to the card. Under a transformed ancestor fixed means
+   * nothing, and the window covers the whole background and is moved with the card each frame.
+   */
+  private frost: HTMLDivElement;
+  /**
+   * The one composited layer: page colour, image and scrim, drifting as the background does
+   * (about the image's centre). Only the window plus a margin in size: every composited layer
+   * costs its full area in memory, however much of it is clipped away.
+   */
+  private frostDrift: HTMLDivElement;
+  private frostImg: HTMLImageElement;
+  private frostFade: HTMLElement;
+  private frostScrim: HTMLDivElement;
+  /** A 0×0 fixed element at 0, 0: it lands there only if position: fixed means the viewport. */
+  private fixedProbe: HTMLDivElement;
+  private drift: Animation | null = null;
+  private driftSource: Animation | null = null;
+  private driftKey = "";
+  private placed = "";
+  private near = true;
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  private drawn = "";
+  private colorKey = "";
+  /** The frost layer is not aligned yet: WebGL draws the whole card. */
+  opaque = true;
+
+  constructor(
+    readonly card: HTMLElement,
+    private bgImg: HTMLImageElement,
+    private onChange: () => void,
+  ) {
+    this.box = document.createElement("div");
+    this.box.className = "lg-refract lg-refract--gl";
+    this.box.setAttribute("aria-hidden", "true");
+    this.frost = document.createElement("div");
+    this.frost.className = "lg-frost";
+    this.frostDrift = document.createElement("div");
+    this.frostDrift.className = "lg-frost__drift";
+    this.frostImg = document.createElement("img");
+    this.frostImg.className = "lg-frost__still";
+    this.frostImg.alt = "";
+    this.frostFade = document.createElement("div");
+    this.frostFade.className = "lg-frost__fade";
+    this.frostFade.append(this.frostImg);
+    this.frostScrim = document.createElement("div");
+    this.frostScrim.className = "lg-frost__scrim";
+    this.frostDrift.append(this.frostFade, this.frostScrim);
+    this.frost.append(this.frostDrift);
+    this.fixedProbe = document.createElement("div");
+    this.fixedProbe.className = "lg-frost__probe";
+    this.canvas = document.createElement("canvas");
+    this.canvas.className = "lg-refract__canvas";
+    this.ctx = this.canvas.getContext("2d")!;
+    this.box.append(this.frost, this.canvas, this.fixedProbe);
+    card.prepend(this.box);
+  }
+
+  /** Whether the frost image (available once its blob URL exists) has loaded. */
+  private frostReady(source: Source, blurPx: number) {
+    const url = source.frost.get(blurPx)?.url;
+    if (!url) return false;
+    if (this.frostImg.getAttribute("src") !== url) {
+      this.frostImg.addEventListener(
+        "load",
+        () => {
+          this.resync();
+          this.invalidate();
+          this.onChange();
+        },
+        { once: true },
+      );
+      this.frostImg.src = url;
+    }
+    return this.frostImg.complete && this.frostImg.naturalWidth > 0;
+  }
+
+  /** Redraw on the next frame no matter what. */
+  invalidate() {
+    this.drawn = "";
+  }
+
+  /** Keeps the frost on the background while the rim is faded out (scrolling, nothing redrawn). */
+  follow(scene: Scene) {
+    if (this.opaque) return;
+    const rect = this.card.getBoundingClientRect();
+    if (this.gate(rect)) this.place(scene, rect);
+  }
+
+  /**
+   * Only cards within a screen of the viewport keep their glass: a fixed frost copy is a layer
+   * the size of the window even when the card is far away and nothing of it shows. Cards further
+   * away are marked far and get the browser's own backdrop blur (liquid-glass.css), which needs
+   * no script: one scrolled in while the main thread is busy still shows frosted glass.
+   */
+  private gate(rect: DOMRect): boolean {
+    const vh = window.innerHeight;
+    const near = rect.bottom > -vh && rect.top < vh * 2;
+    if (near !== this.near) {
+      this.near = near;
+      this.card.toggleAttribute("data-lg-far", !near);
+      if (near) this.invalidate();
+    }
+    return near;
+  }
+
+  /** Lines the frost up with the background: fixed where possible, else moved with the card. */
+  private place(scene: Scene, rect: DOMRect) {
+    const probe = this.fixedProbe.getBoundingClientRect();
+    const fixed = Math.abs(probe.left) < 0.5 && Math.abs(probe.top) < 0.5;
+    const { bg, img } = scene;
+    // The window on screen: the card's column, the background's full height. Fixed coordinates
+    // leave out the overscroll bounce, which the card's own box includes.
+    const x = fixed ? rect.left + this.card.clientLeft - scene.over.x : bg.left;
+    const w = fixed ? this.card.clientWidth : bg.width;
+    const y = bg.top;
+    const h = bg.height;
+    const mx = img.width * DRIFT_MARGIN;
+    const my = img.height * DRIFT_MARGIN;
+    const fs = this.frost.style;
+    const key = `${fixed}|${x},${y},${w},${h}|${img.left},${img.top},${img.width},${img.height}`;
+    if (key !== this.placed) {
+      this.placed = key;
+      fs.position = fixed ? "fixed" : "";
+      fs.left = fixed ? `${x}px` : "0px";
+      fs.top = fixed ? `${y}px` : "0px";
+      fs.width = `${w}px`;
+      fs.height = `${h}px`;
+      const ds = this.frostDrift.style;
+      ds.left = `${-mx}px`;
+      ds.top = `${-my}px`;
+      ds.width = `${w + 2 * mx}px`;
+      ds.height = `${h + 2 * my}px`;
+      // The image at its own place on screen, in the drift layer's coordinates
+      const ox = x - mx;
+      const oy = y - my;
+      const is = this.frostImg.style;
+      is.left = `${img.left - ox}px`;
+      is.top = `${img.top - oy}px`;
+      is.width = `${img.width}px`;
+      is.height = `${img.height}px`;
+      ds.transformOrigin = `${img.left + img.width / 2 - ox}px ${img.top + img.height / 2 - oy}px`;
+    }
+    fs.transform = fixed
+      ? ""
+      : `translate(${bg.left + scene.over.x - rect.left - this.card.clientLeft}px, ${bg.top + scene.over.y - rect.top - this.card.clientTop}px)`;
+    this.animateDrift(img.width, img.height);
+  }
+
+  /** The background's drift on the drift layer, in px of the image box. */
+  private animateDrift(w: number, h: number) {
+    const source = cssAnimation(this.bgImg) ?? null;
+    const key = `${w}x${h}`;
+    if (source === this.driftSource && key === this.driftKey) return;
+    this.driftSource = source;
+    this.driftKey = key;
+    this.drift?.cancel();
+    this.drift = null;
+    const frames = source && driftFrames(source, w, h);
+    if (!source || !frames) return;
+    const t = source.effect!.getTiming();
+    this.drift = this.frostDrift.animate(frames, {
+      duration: t.duration,
+      iterations: t.iterations,
+      direction: t.direction,
+      delay: t.delay,
+      fill: t.fill,
+      easing: t.easing,
+    });
+    syncAnimation(source, this.drift);
+  }
+
+  /** Returns whether anything was drawn. */
+  draw(r: Renderer, scene: Scene, blurPx: number, radius: number, onTainted: () => void): boolean {
+    if (r.lost || !r.gl) return false;
+    const rect = this.card.getBoundingClientRect();
+    const vh = window.innerHeight;
+    // Cards just outside the viewport are kept up to date too, so one scrolled in by the
+    // compositor before this loop runs never shows a stale frame
+    this.gate(rect);
+    if (rect.bottom < -vh * OVERDRAW || rect.top > vh * (1 + OVERDRAW)) return false;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+    const cw = this.card.offsetWidth;
+    const ch = this.card.offsetHeight;
+    // The card's full pixel grid, exactly as a canvas covering the whole card would have it
+    const fullW = Math.round(cw * dpr);
+    const fullH = Math.round(ch * dpr);
+    const scale = cw ? fullW / cw : dpr;
+    // Only the rows near the viewport (in the card's own, unscaled layout coordinates)
+    const ky = rect.height ? ch / rect.height : 1;
+    const from = Math.max(0, (-rect.top - vh * OVERDRAW) * ky);
+    const to = Math.min(ch, (vh * (1 + OVERDRAW) - rect.top) * ky);
+    const y0 = Math.max(0, Math.floor(from * scale));
+    const y1 = Math.min(fullH, Math.ceil(to * scale));
+    const w = fullW;
+    const h = Math.max(0, y1 - y0);
+
+    // Oversized cards fall back to CSS frosted glass
+    if (
+      cw <= 0 ||
+      ch <= 0 ||
+      w > r.maxTex ||
+      h > r.maxTex ||
+      w * h > MAX_CANVAS_PIXELS
+    ) {
+      this.lose();
+      return false;
+    }
+
+    const key = `${scene.key}|${rect.left},${rect.top},${rect.width},${rect.height}|${radius}|${blurPx}|${y0},${y1}`;
+    if (key === this.drawn) return false;
+    this.drawn = key;
+
+    // Frost layer: page colour, scrim and fade-in exactly as the real background
+    const colorKey = `${scene.page.join()}|${scene.scrim.join()}|${scene.imgLoaded}|${radius}`;
+    if (colorKey !== this.colorKey) {
+      this.colorKey = colorKey;
+      this.frostDrift.style.backgroundColor = css(scene.page);
+      this.frostScrim.style.backgroundColor = css(scene.scrim);
+      this.frostFade.classList.toggle("is-loaded", scene.imgLoaded);
+      this.box.style.clipPath = `inset(0 round ${radius}px)`;
+    }
+    const bindState = r.bind(scene.source, blurPx);
+    if (bindState === "tainted") {
+      this.lose();
+      onTainted();
+      return false;
+    }
+    // Blur variant exceeded budget: fall back to CSS frosted glass
+    if (scene.source && !scene.source.frost.has(blurPx)) {
+      this.lose();
+      return false;
+    }
+    const bound = bindState === "ok";
+    this.card.dataset.refractReady = "";
+    // Line the frost up with the background, in this same frame as the rim. While the card is
+    // scaled (an entrance animation), or if the composited frost layer would exceed the memory
+    // budget, WebGL draws the whole card without a separate frost layer.
+    const scaled = Math.abs(rect.width - cw) > 0.5 || Math.abs(rect.height - ch) > 0.5;
+    const frostLayerW = cw + 2 * scene.img.width * DRIFT_MARGIN;
+    const frostLayerH = scene.bg.height + 2 * scene.img.height * DRIFT_MARGIN;
+    const frostOverBudget = frostLayerW * frostLayerH * dpr * dpr > MAX_FROST_LAYER_PIXELS;
+    const opaque = !scene.source || !this.frostReady(scene.source, blurPx) || scaled || frostOverBudget;
+    this.frost.style.visibility = opaque ? "hidden" : "";
+    if (!opaque) this.place(scene, rect);
+    this.opaque = opaque;
+    this.box.toggleAttribute("data-opaque", opaque);
+
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+    // Placed the way a whole-card canvas stretched to 100% height would put these rows. In
+    // percent, not px: offsetHeight is rounded and the card's real height is not
+    this.canvas.style.top = fullH ? `${(y0 / fullH) * 100}%` : "0";
+    this.canvas.style.height = fullH ? `${(h / fullH) * 100}%` : "0";
+    if (!w || !h) return true;
+
+    const gl = r.gl;
+    r.fit(w, h);
+    r.use();
+    if (!bound) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
+    gl.viewport(0, 0, w, h);
+    gl.uniform1i(r.u("uSharp"), 0);
+    gl.uniform1i(r.u("uBlur"), 1);
+    gl.uniform2f(r.u("uCanvas"), w, h);
+    gl.uniform1f(r.u("uDpr"), scale);
+    gl.uniform2f(r.u("uOffset"), 0, y0);
+    // Shape from the layout size, position from the screen (entrance animations scale)
+    gl.uniform2f(r.u("uSize"), cw, ch);
+    gl.uniform1f(r.u("uRadius"), radius);
+    gl.uniform2f(r.u("uOrigin"), rect.left, rect.top);
+    gl.uniform3f(r.u("uU"), ...scene.u);
+    gl.uniform3f(r.u("uV"), ...scene.v);
+    gl.uniform3f(r.u("uPage"), scene.page[0], scene.page[1], scene.page[2]);
+    gl.uniform4f(r.u("uScrim"), ...scene.scrim);
+    gl.uniform1f(r.u("uImgAlpha"), bound ? scene.imgAlpha : 0);
+    gl.uniform1f(r.u("uOpaque"), opaque ? 1 : 0);
+    gl.uniform1f(r.u("uBand"), BAND);
+    gl.uniform1f(r.u("uStrength"), STRENGTH);
+    gl.uniform1f(r.u("uChroma"), CHROMA);
+    gl.uniform1f(r.u("uEdge"), EDGE);
+    gl.uniform1f(r.u("uSpec"), SPECULAR);
+    const a = (LIGHT_ANGLE * Math.PI) / 180;
+    gl.uniform2f(r.u("uLight"), Math.cos(a), Math.sin(a));
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(0, 0, w, h);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // The viewport sits at the bottom-left of the shared canvas, which is its lowest rows as an image
+    this.ctx.clearRect(0, 0, w, h);
+    this.ctx.drawImage(r.canvas, 0, r.canvas.height - h, w, h, 0, 0, w, h);
+    return true;
+  }
+
+  /** After the background image changes, line the frost drift up again. */
+  resync() {
+    const source = cssAnimation(this.bgImg);
+    if (source && this.drift) syncAnimation(source, this.drift);
+  }
+
+  lose() {
+    delete this.card.dataset.refractReady;
+    this.card.removeAttribute("data-lg-far");
+    this.canvas.width = 0;
+    this.canvas.height = 0;
+    this.invalidate();
+  }
+
+  destroy() {
+    this.drift?.cancel();
+    this.box.remove();
+    this.card.removeAttribute("data-lg-far");
+    delete this.card.dataset.refractReady;
+  }
+}
+
+export interface Background {
+  /** The fixed background container (.lg-bg). */
+  root: HTMLElement;
+  img: HTMLImageElement;
+  scrim: HTMLElement;
+}
+
+export interface GlassGl {
+  /** Re-evaluate whether the glass should be on, adding or removing it. */
+  apply(): void;
+  add(card: HTMLElement): void;
+  remove(card: HTMLElement): void;
+  /** Something changed that no event reports: redraw on the next frame. */
+  invalidate(): void;
+  /** Tear down listeners, observers, canvases, and blob URLs. */
+  destroy(): void;
+}
+
+export interface GlOptions {
+  /** Fade the rim out while scrolling instead of redrawing every frame (default false). */
+  fadeOnScroll?: boolean;
+}
+
+export function initGlass(
+  bg: Background,
+  targets: Set<HTMLElement>,
+  wanted: { readonly matches: boolean },
+  options: GlOptions = {},
+): GlassGl {
+  const { img, root: bgRoot, scrim: scrimEl } = bg;
+  const imgStyle = getComputedStyle(img);
+  const bgBefore = getComputedStyle(bgRoot, "::before");
+  const scrimStyle = getComputedStyle(scrimEl);
+
+  const panes = new Map<HTMLElement, Pane>();
+  let renderer: Renderer | null = null;
+  let source: Source | null = null;
+  let taintedKey = "";
+  let destroyed = false;
+
+  const revokeSource = () => {
+    for (const f of source?.frost.values() ?? []) if (f.url) URL.revokeObjectURL(f.url);
+    source = null;
+  };
+
+  /** A new image (or blur radius) prepares again; the sharp copy is about one image pixel per CSS px. */
+  const prepare = (blurs: number[]): Source | null => {
+    const src = img.currentSrc || img.src;
+    if (!src || !img.complete || !img.naturalWidth || !img.offsetWidth) return null;
+    const baseScale = Math.min(1, (img.offsetWidth * 1.1) / img.naturalWidth);
+    const [sw, sh] = fitBudget(img.naturalWidth * baseScale, img.naturalHeight * baseScale, MAX_SHARP_DIM, MAX_SHARP_PIXELS);
+    const key = `${src}@${sw}x${sh}`;
+    if (taintedKey === key) return null;
+    const clampedBlurs = [...new Set(blurs.map((b) => Math.min(Math.max(Math.round(b), 0), MAX_BLUR_PX)))];
+    if (source?.key === key && clampedBlurs.every((b) => source!.frost.has(b) || source!.frost.size >= MAX_BLUR_VARIANTS)) {
+      return source;
+    }
+    if (source?.key !== key) {
+      revokeSource();
+      try {
+        const sharp = document.createElement("canvas");
+        sharp.width = sw;
+        sharp.height = sh;
+        sharp.getContext("2d")!.drawImage(img, 0, 0, sw, sh);
+        source = { key, sharp, frost: new Map() };
+      } catch {
+        taintedKey = key;
+        return null;
+      }
+    }
+    for (const blur of clampedBlurs) {
+      if (source.frost.has(blur)) continue;
+      if (source.frost.size >= MAX_BLUR_VARIANTS) break;
+      const res = bakeFrostChecked(img, blur);
+      if (!res.ok) {
+        if (res.reason === "tainted") {
+          taintedKey = key;
+          revokeSource();
+        }
+        return null;
+      }
+      const entry = { canvas: res.canvas, url: "" };
+      source.frost.set(blur, entry);
+      // The frost layer is a plain <img>: every card shares one decoded image
+      const owner = source;
+      res.canvas.toBlob(
+        (blob) => {
+          if (!blob || destroyed || source !== owner) return;
+          entry.url = URL.createObjectURL(blob);
+          for (const pane of panes.values()) pane.invalidate();
+          wake();
+        },
+        "image/jpeg",
+        0.92,
+      );
+    }
+    return source.frost.size ? source : null;
+  };
+
+  const blurOf = new Map<HTMLElement, number>();
+  const radiusOf = new Map<HTMLElement, number>();
+  const measure = (card: HTMLElement) => {
+    const style = getComputedStyle(card);
+    const rawBlur = Math.round(parseFloat(style.getPropertyValue("--lg-blur")) || 0);
+    blurOf.set(card, Math.min(Math.max(rawBlur, 0), MAX_BLUR_PX));
+    radiusOf.set(card, parseFloat(style.borderTopLeftRadius) || 0);
+  };
+
+  const readScene = (): Scene | null => {
+    // The image's layout box and the drift's current transform (about the image centre)
+    const box = bgRoot.getBoundingClientRect();
+    const over = overscroll();
+    const left = img.offsetLeft + box.left;
+    const top = img.offsetTop + box.top;
+    // Where the image shows, for the rim (which works in screen coordinates as the cards report them)
+    const showLeft = left + over.x;
+    const showTop = top + over.y;
+    const bw = img.offsetWidth;
+    const bh = img.offsetHeight;
+    const [a, b, c, d, e, f] = matrixOf(imgStyle.transform);
+    const cx = showLeft + bw / 2;
+    const cy = showTop + bh / 2;
+    // Screen point P = C + M (Q - C) + t → Q = C + M⁻¹ (P - C - t)
+    const det = a * d - b * c || 1;
+    const ia = d / det;
+    const ib = -b / det;
+    const ic = -c / det;
+    const id = a / det;
+    // object-fit: cover
+    const nw = img.naturalWidth || 1;
+    const nh = img.naturalHeight || 1;
+    const s = Math.max(bw / nw, bh / nh);
+    const ox = showLeft + (bw - nw * s) / 2;
+    const oy = showTop + (bh - nh * s) / 2;
+    const kx = 1 / (nw * s);
+    const ky = 1 / (nh * s);
+    const u: [number, number, number] = [ia * kx, ic * kx, (cx - ia * (cx + e) - ic * (cy + f) - ox) * kx];
+    const v: [number, number, number] = [ib * ky, id * ky, (cy - ib * (cx + e) - id * (cy + f) - oy) * ky];
+    const scrimRaw = parseColor(scrimStyle.backgroundColor);
+    const scrim = saturate([scrimRaw[0], scrimRaw[1], scrimRaw[2], scrimRaw[3] * Number(scrimStyle.opacity)]);
+    const page = saturate(parseColor(bgBefore.backgroundColor));
+    const imgAlpha = Number(imgStyle.opacity);
+    const imgLoaded = img.classList.contains("is-loaded");
+    const src = prepare([...new Set([...targets].map((t) => blurOf.get(t) ?? 0))]);
+    return {
+      key: `${u.join()}|${v.join()}|${scrim.join()}|${page.join()}|${imgAlpha}|${imgLoaded}|${src?.key}|${box.left},${box.top},${box.width},${box.height}`,
+      u,
+      v,
+      page,
+      scrim,
+      imgAlpha,
+      imgLoaded,
+      bg: { left: box.left, top: box.top, width: box.width, height: box.height },
+      img: { left, top, width: bw, height: bh },
+      over,
+      source: src,
+    };
+  };
+
+  // While scrolling the glass redraws every frame, edge and middle together. Devices that cannot
+  // keep up (perf.ts adds .lg-fade-rim), or options.fadeOnScroll, fade the rim out instead and
+  // draw it once scrolling stops; the frost alone stays.
+  let scrolling = 0;
+  const hideRim = (ms: number) => {
+    clearTimeout(scrolling);
+    root.classList.add(CLS.scrolling);
+    scrolling = window.setTimeout(() => {
+      scrolling = 0;
+      root.classList.remove(CLS.scrolling);
+      wake();
+    }, ms);
+  };
+
+  /** Returns whether anything changed on screen. */
+  const drawAll = (): boolean => {
+    if (destroyed || !renderer || renderer.lost) return false;
+    const scene = readScene();
+    if (!scene) return false;
+    if (!scene.source && taintedKey) {
+      for (const pane of panes.values()) pane.lose();
+      return false;
+    }
+    let drew = false;
+    const onTainted = () => {
+      if (scene.source) taintedKey = scene.source.key;
+      revokeSource();
+      for (const pane of panes.values()) pane.lose();
+    };
+    for (const [card, pane] of panes) {
+      // While faded out there is nothing to draw (except cards WebGL still draws whole)
+      if (!scrolling || pane.opaque) drew = pane.draw(renderer, scene, blurOf.get(card) ?? 0, radiusOf.get(card) ?? 0, onTainted) || drew;
+      else pane.follow(scene);
+    }
+    return drew;
+  };
+
+  // The loop runs while something moves and sleeps otherwise.
+  let raf = 0;
+  let quiet = 0;
+  let poll = 0;
+  let step = 0;
+  const sleep = () => {
+    clearTimeout(poll);
+    clearTimeout(step);
+    if (!wanted.matches || !panes.size) return;
+    poll = window.setTimeout(() => {
+      if (drawAll()) wake();
+      else sleep();
+    }, IDLE_POLL);
+    // The drift moves in steps (steps(150) over 50s: three a second); wake for the next one.
+    // A smooth drift never lets the loop sleep at all (see frame).
+    const anim = cssAnimation(img);
+    const timing = anim?.effect?.getTiming();
+    const steps = typeof timing?.easing === "string" ? /^steps\((\d+)/.exec(timing.easing) : null;
+    if (anim && anim.playState === "running" && steps && typeof timing?.duration === "number") {
+      const interval = timing.duration / Number(steps[1]);
+      const now = Number(anim.currentTime ?? 0);
+      const next = interval - (now % interval);
+      step = window.setTimeout(wake, Math.max(0, next - 4));
+    }
+  };
+  const smoothDrift = () => {
+    const anim = cssAnimation(img);
+    const easing = anim?.effect?.getTiming().easing;
+    return !!anim && anim.playState === "running" && typeof easing === "string" && !easing.startsWith("steps(");
+  };
+  const frame = () => {
+    raf = 0;
+    if (!wanted.matches) return;
+    quiet = drawAll() ? 0 : quiet + 1;
+    if (quiet < QUIET_FRAMES || scrolling || smoothDrift()) raf = requestAnimationFrame(frame);
+    else sleep();
+  };
+  function wake() {
+    if (destroyed || !wanted.matches || !panes.size) return;
+    quiet = 0;
+    clearTimeout(poll);
+    clearTimeout(step);
+    if (!raf) raf = requestAnimationFrame(frame);
+  }
+
+  const onScroll = () => {
+    if (options.fadeOnScroll || root.classList.contains(CLS.fadeRim)) hideRim(SCROLL_IDLE);
+    wake();
+  };
+  const onShift = () => {
+    if (destroyed || !wanted.matches || !panes.size) return;
+    if (options.fadeOnScroll || root.classList.contains(CLS.fadeRim)) hideRim(SCROLL_IDLE);
+    else drawAll();
+  };
+  const onBackground = () => {
+    taintedKey = "";
+    for (const pane of panes.values()) pane.resync();
+    wake();
+  };
+  const onImgLoad = () => {
+    taintedKey = "";
+    wake();
+  };
+  const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
+
+  window.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener("resize", wake, { passive: true });
+  // The overscroll bounce moved the page: redraw now rather than a frame late; phones and
+  // struggling desktops fade out as for a scroll
+  window.addEventListener(EVT.shift, onShift);
+  // Entrance animations, the background's fade-in and theme transitions all move or recolour glass
+  const animEvents = ["animationstart", "animationend", "transitionrun", "transitionend"] as const;
+  for (const type of animEvents) {
+    document.addEventListener(type, wake, { capture: true, passive: true });
+  }
+  // A theme switch without a transition changes custom properties and nothing else
+  const themeObserver = new MutationObserver(wake);
+  themeObserver.observe(root, { attributes: true, attributeFilter: ["class", "data-theme", "style"] });
+  darkMedia.addEventListener("change", wake);
+  img.addEventListener("load", onImgLoad);
+
+  const observer = new ResizeObserver((records) => {
+    for (const r of records) measure(r.target as HTMLElement);
+    wake();
+  });
+  document.addEventListener(EVT.background, onBackground);
+
+  const lost = () => {
+    for (const pane of panes.values()) pane.lose();
+  };
+  const restored = () => {
+    for (const pane of panes.values()) pane.invalidate();
+    wake();
+  };
+
+  const attach = (card: HTMLElement) => {
+    if (panes.has(card) || panes.size >= MAX_CARDS) return;
+    measure(card);
+    observer.observe(card);
+    panes.set(card, new Pane(card, img, wake));
+  };
+  const detach = (card: HTMLElement) => {
+    panes.get(card)?.destroy();
+    panes.delete(card);
+    blurOf.delete(card);
+    radiusOf.delete(card);
+    observer.unobserve(card);
+  };
+
+  const apply = () => {
+    if (destroyed) return;
+    if (wanted.matches) {
+      renderer ??= new Renderer(lost, restored);
+      if (!renderer.gl) return;
+      for (const card of targets) attach(card);
+      wake();
+    } else {
+      observer.disconnect();
+      for (const pane of panes.values()) pane.destroy();
+      panes.clear();
+      blurOf.clear();
+      radiusOf.clear();
+      renderer?.destroy();
+      renderer = null;
+      cancelAnimationFrame(raf);
+      raf = 0;
+      clearTimeout(poll);
+      clearTimeout(step);
+    }
+  };
+
+  return {
+    apply,
+    add(card) {
+      if (destroyed) return;
+      targets.add(card);
+      if (wanted.matches && renderer?.gl) {
+        attach(card);
+        wake();
+      }
+    },
+    remove(card) {
+      targets.delete(card);
+      detach(card);
+    },
+    invalidate() {
+      if (destroyed) return;
+      for (const pane of panes.values()) pane.invalidate();
+      wake();
+    },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", wake);
+      window.removeEventListener(EVT.shift, onShift);
+      for (const type of animEvents) document.removeEventListener(type, wake, { capture: true });
+      themeObserver.disconnect();
+      darkMedia.removeEventListener("change", wake);
+      img.removeEventListener("load", onImgLoad);
+      document.removeEventListener(EVT.background, onBackground);
+      observer.disconnect();
+      clearTimeout(scrolling);
+      scrolling = 0;
+      root.classList.remove(CLS.scrolling);
+      cancelAnimationFrame(raf);
+      raf = 0;
+      clearTimeout(poll);
+      clearTimeout(step);
+      for (const pane of panes.values()) pane.destroy();
+      panes.clear();
+      targets.clear();
+      blurOf.clear();
+      radiusOf.clear();
+      revokeSource();
+      renderer?.destroy();
+      renderer = null;
+    },
+  };
+}

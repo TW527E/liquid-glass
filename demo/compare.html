@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Liquid Glass — Engine Comparison</title>
+  <link rel="stylesheet" href="../dist/liquid-glass.css" />
+  <style>
+    :root { color-scheme: light dark; --text: #14161c; --muted: rgb(20 22 28 / .7); }
+    :root[data-theme="dark"] { --text: #f5f2ee; --muted: rgb(245 242 238 / .72); }
+    @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --text: #f5f2ee; --muted: rgb(245 242 238 / .72); } }
+    body { margin: 0; font: 16px/1.6 "Noto Sans TC", system-ui, sans-serif; color: var(--text); }
+    .page { position: relative; max-width: 1000px; margin: 0 auto; padding: 40px 24px 50vh; display: grid; gap: 28px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+    .card { border-radius: 28px; padding: 26px; height: 260px; box-sizing: border-box; }
+    .card h2 { margin: 0 0 6px; font-size: 19px; }
+    .card p { margin: 0; color: var(--muted); font-size: 14px; }
+    .warm { --lg-tint: rgb(163 80 43 / .42); }
+    .note { padding: 18px 26px; border-radius: 22px; height: auto; }
+  </style>
+</head>
+<body>
+  <div class="lg-bg" aria-hidden="true"><img class="lg-bg__img" alt="" /><div class="lg-bg__scrim"></div></div>
+  <main class="page">
+    <section class="card note lg-glass">
+      <h2>Engine Comparison</h2>
+      <p id="info"></p>
+      <p><button id="jank" type="button">Simulate 3s main-thread stall (starts after 1s — scroll immediately)</button></p>
+    </section>
+  </main>
+  <script type="module">
+    import { createLiquidGlass, preload, showBackground } from "../dist/liquid-glass.js";
+    const q = new URLSearchParams(location.search);
+    const theme = q.get("theme");
+    if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+
+    const only = q.get("only"); // "gl" | "comp" | null (side by side)
+    const page = document.querySelector(".page");
+    const clampInt = (raw, fallback, min, max) => {
+      const n = Number(raw);
+      return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback;
+    };
+    const rows = clampInt(q.get("rows") ?? 5, 5, 1, 30);
+    const variants = ["Default", "Clear", "Warm tint"];
+    for (let r = 0; r < rows; r++) {
+      const row = document.createElement("div");
+      row.className = "row";
+      for (let c = 0; c < 2; c++) {
+        const type = only === "gl" || only === "comp" ? only : c === 0 ? "gl" : "comp";
+        const card = document.createElement("section");
+        card.className = "card lg-glass" + (r % 3 === 1 ? " lg-glass--clear" : "") + (r % 3 === 2 ? " lg-glass--tint warm" : "");
+        const h2 = document.createElement("h2");
+        h2.textContent = q.has("same") ? "Glass" : type === "gl" ? "WebGL" : "Compositor";
+        const p = document.createElement("p");
+        p.textContent = variants[r % 3];
+        card.append(h2, p);
+        card.setAttribute("data-lg-refract", "");
+        if (type === "gl") card.dataset.lgEngine = "gl";
+        row.append(card);
+      }
+      page.append(row);
+    }
+
+    if (!q.has("perf")) {
+      for (const k of ["lg-perf-lite", "lg-perf-fade", "lg-perf-mode"]) {
+        try { localStorage.removeItem(k); } catch {}
+      }
+    }
+    const engineParam = q.get("engine");
+    const engine = engineParam === "composite" || engineParam === "gl" || engineParam === "svg" ? engineParam : "auto";
+    const glass = createLiquidGlass({
+      maps: "../maps/",
+      overscroll: q.has("bounce") ? ".page" : null,
+      engine,
+      perf: q.has("perf") ? {} : false,
+    });
+
+    const info = document.getElementById("info");
+    const updateStatus = () => {
+      const c = document.documentElement.classList;
+      const tier = c.contains("lg-lite") ? "lite" : c.contains("lg-fade-rim") ? "fade-rim" : "full";
+      info.textContent = `Left: WebGL, Right: Compositor (mode: ${glass.mode}, tier: ${tier}, perf: ${q.has("perf") ? "on" : "off"}). Query params: ?only=gl|comp, ?rows=N, ?theme=light|dark, ?bounce, ?perf.`;
+    };
+    updateStatus();
+    new MutationObserver(updateStatus).observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+
+    document.getElementById("jank").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      btn.textContent = "Stalling in 1s — start scrolling...";
+      setTimeout(() => {
+        const t = performance.now();
+        while (performance.now() - t < 3000) {}
+        btn.textContent = "Simulate 3s main-thread stall (starts after 1s — scroll immediately)";
+      }, 1000);
+    });
+
+    preload("bg.webp").then((src) => showBackground(document.querySelector(".lg-bg__img"), src));
+  </script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+{
+  "name": "@tw527e/liquid-glass",
+  "version": "0.1.0",
+  "description": "Liquid glass cards over a background image: WebGL edge refraction with SVG and CSS fallbacks.",
+  "type": "module",
+  "license": "MIT",
+  "author": "TW527E",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TW527E/liquid-glass.git"
+  },
+  "homepage": "https://github.com/TW527E/liquid-glass#readme",
+  "packageManager": "pnpm@12.16.1",
+  "sideEffects": [
+    "*.css"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/liquid-glass.js"
+    },
+    "./style.css": "./dist/liquid-glass.css",
+    "./maps/*": "./maps/*"
+  },
+  "files": [
+    "dist",
+    "maps",
+    "src"
+  ],
+  "scripts": {
+    "dev": "vite --config vite.config.ts demo",
+    "build": "vite build && node -e \"require('fs').copyFileSync('src/liquid-glass.css','dist/liquid-glass.css')\" && tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit",
+    "maps": "node scripts/make-glass-maps.mjs",
+    "prepare": "vite build && node -e \"require('fs').copyFileSync('src/liquid-glass.css','dist/liquid-glass.css')\" && tsc -p tsconfig.build.json"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3",
+    "vite": "^8.4.2"
+  }
+}
