@@ -5,18 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Liquid Glass Demo</title>
   <link rel="stylesheet" href="../dist/liquid-glass.css" />
+  <link rel="stylesheet" href="../dist/components.css" />
   <style>
-    :root { color-scheme: light dark; --text: #14161c; --muted: rgb(20 22 28 / .7); }
-    :root[data-theme="dark"] { --text: #f5f2ee; --muted: rgb(245 242 238 / .72); }
-    body { margin: 0; font: 16px/1.6 "Noto Sans TC", system-ui, sans-serif; color: var(--text); }
-    .page { position: relative; max-width: 1080px; margin: 0 auto; padding: 48px 24px 96px; display: grid; gap: 24px; }
+    :root { color-scheme: light dark; }
+    body { margin: 0; font: 16px/1.6 "Noto Sans TC", system-ui, sans-serif; color: var(--lg-text); }
+    .page { position: relative; max-width: 1080px; margin: 0 auto; padding: 36px 24px 96px; display: grid; gap: 24px; }
     .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 24px; }
-    .card { border-radius: 28px; padding: 28px; min-height: 150px; }
-    .card h2 { margin: 0 0 6px; font-size: 20px; }
-    .card p { margin: 0; color: var(--muted); font-size: 14px; }
-    .hero { min-height: 220px; display: grid; align-content: end; }
+    .card { min-height: 150px; }
+    .card h2, .lg-tile h3 { margin: 0 0 6px; font-size: 20px; }
+    .card p, .lg-tile p { margin: 0; color: var(--lg-text-muted); font-size: 14px; }
+    .hero { min-height: 220px; display: grid; align-content: end; gap: 10px; }
     .hero h1 { margin: 0; font: 600 44px/1.1 Georgia, "Noto Serif TC", serif; letter-spacing: -.01em; }
-    .pill { justify-self: start; border-radius: 999px; padding: 10px 20px; font-weight: 600; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
     code { font-size: 12px; opacity: .75; }
     .warm { --lg-tint: rgb(163 80 43 / .42); }
     .pink { --lg-tint: rgb(196 64 120 / .42); }
@@ -27,28 +27,76 @@
 <body>
   <div class="lg-bg" aria-hidden="true"><img class="lg-bg__img" alt="" /><div class="lg-bg__scrim"></div></div>
   <main class="page">
-    <section class="card hero lg-glass" data-lg-refract>
+    <nav class="lg-bar lg-glass lg-glass--clear" data-lg-cursor="off">
+      <button id="toggle-cursor" class="lg-pill lg-glass" type="button">iPadOS 隱藏系統游標：關</button>
+      <button id="toggle-theme" class="lg-pill lg-glass" type="button">切換深／淺色</button>
+      <span style="margin-left:auto;font-size:13px;color:var(--lg-text-muted)" id="mode"></span>
+    </nav>
+
+    <section class="lg-card card hero lg-glass" data-lg-refract>
       <h1>Liquid Glass</h1>
-      <p>WebGL 邊緣折射 · 共用 context · <span id="mode"></span></p>
+      <p>標準組件 · 邊緣折射 · iPadOS 磁吸游標（移動滑鼠體驗 highlight / lift / hover / beam / off / native）</p>
+      <div class="controls">
+        <button class="lg-btn lg-glass" type="button" data-lg-cursor="highlight">Highlight 按鈕</button>
+        <button class="lg-pill lg-glass lg-glass--tint warm strong" type="button" data-lg-cursor="highlight" data-lg-cursor-pad="8">膠囊（pad=8）</button>
+        <button class="lg-btn lg-glass" type="button" data-lg-cursor="off">不吸附（off）</button>
+        <button class="lg-btn lg-glass" type="button" data-lg-cursor="native">還原系統游標（native）</button>
+      </div>
     </section>
+
     <div class="row">
-      <section class="card lg-glass" data-lg-refract><h2>預設玻璃</h2><p>中性，跟 tw527e.zip 一樣</p><code>.lg-glass</code></section>
-      <section class="card lg-glass lg-glass--clear" data-lg-refract><h2>清透玻璃</h2><p>模糊較輕，背景與折射更明顯</p><code>.lg-glass--clear</code></section>
-      <section class="card lg-glass lg-glass--tint warm" data-lg-refract><h2>暖色 tint</h2><p>主題色 30%</p><code>.lg-glass--tint</code></section>
+      <section class="lg-card card lg-glass" data-lg-refract><h2>預設玻璃</h2><p>標準卡片（.lg-card）</p><code>.lg-glass</code></section>
+      <section class="lg-card card lg-glass lg-glass--clear" data-lg-refract><h2>清透玻璃</h2><p>模糊較輕，背景與折射更明顯</p><code>.lg-glass--clear</code></section>
+      <section class="lg-card card lg-glass lg-glass--tint warm" data-lg-refract><h2>暖色 tint</h2><p>主題色 30%</p><code>.lg-glass--tint</code></section>
     </div>
+
     <div class="row">
-      <section class="card lg-glass lg-glass--tint pink" data-lg-refract><h2>粉色 tint</h2><p>30%</p></section>
-      <section class="card lg-glass lg-glass--tint sky strong" data-lg-refract><h2>藍色 tint</h2><p>55%，較濃</p></section>
-      <section class="card lg-glass lg-glass--clear lg-glass--tint warm" data-lg-refract><h2>清透 + tint</h2><p>清透玻璃加主題色</p></section>
+      <a class="lg-tile lg-glass lg-glass--tint pink" href="#lift-1" data-lg-refract data-lg-cursor="lift">
+        <h3>Lift 互動磚</h3>
+        <p>滑鼠移入微上浮並聚光（data-lg-cursor="lift"）</p>
+      </a>
+      <a class="lg-tile lg-glass lg-glass--tint sky strong" href="#lift-2" data-lg-refract data-lg-cursor="lift">
+        <h3>Lift 互動磚（濃色）</h3>
+        <p>55% tint + lift 視差上浮</p>
+      </a>
+      <div class="lg-card lg-glass lg-glass--clear lg-glass--tint warm" data-lg-refract>
+        <h3>文字與輸入框（Beam）</h3>
+        <p style="margin-bottom:10px">滑過這段文字或下方輸入框會變垂直細線。</p>
+        <input class="lg-field" type="text" placeholder="試著輸入文字（隱藏模式打字會自動淡出游標）" />
+      </div>
     </div>
-    <span class="pill lg-glass lg-glass--tint warm strong">小元件也能染色</span>
   </main>
   <script type="module">
     import { createLiquidGlass, preload, showBackground } from "../dist/liquid-glass.js";
-    const theme = new URLSearchParams(location.search).get("theme");
-    if (theme) document.documentElement.dataset.theme = theme;
-    const glass = createLiquidGlass({ maps: "../maps/", overscroll: ".page" });
+    const q = new URLSearchParams(location.search);
+    const theme = q.get("theme");
+    if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+    let hideNative = q.has("hide-native");
+
+    const glass = createLiquidGlass({
+      maps: "../maps/",
+      overscroll: ".page",
+      cursor: { hideNative },
+    });
     document.getElementById("mode").textContent = `mode: ${glass.mode}`;
+
+    const cursorBtn = document.getElementById("toggle-cursor");
+    const syncCursorLabel = () => {
+      cursorBtn.textContent = `iPadOS 隱藏系統游標：${hideNative ? "開" : "關"}`;
+    };
+    syncCursorLabel();
+    cursorBtn.addEventListener("click", () => {
+      hideNative = !hideNative;
+      glass.cursor?.setHideNative(hideNative);
+      syncCursorLabel();
+    });
+
+    document.getElementById("toggle-theme").addEventListener("click", () => {
+      const dark = document.documentElement.dataset.theme === "dark" ||
+        (!document.documentElement.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.dataset.theme = dark ? "light" : "dark";
+    });
+
     const img = document.querySelector(".lg-bg__img");
     preload("bg.webp").then((src) => showBackground(img, src));
   </script>

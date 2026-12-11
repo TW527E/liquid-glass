@@ -55,15 +55,68 @@ preload("/bg.webp").then((src) => showBackground(bgImg, src));
 | `fadeOnScroll` | `boolean` | `false` | Fade the WebGL rim out while scrolling and redraw once idle. |
 | `engine` | `"auto" \| "composite" \| "gl" \| "svg"` | `"auto"` | Force a specific engine (mainly for testing). Per-card override: `data-lg-engine="gl"`. |
 | `perf` | `PerfOptions \| false` | `{}` | Automatic frame-drop step-down configuration, or `false` to disable monitoring. |
+| `cursor` | `boolean \| CursorOptions` | `false` | Enable the iPadOS-inspired magnetic pointer (`true` for overlay mode, or pass `CursorOptions` such as `{ hideNative: true }`). |
 
 Returns a `LiquidGlass` instance:
 
 - `mode`: `"composite" | "gl" | "backdrop" | "mirror" | "css"`
+- `cursor`: active `CursorHandle` when `options.cursor` is enabled, else `null`.
 - `add(el: HTMLElement)`: attach pointer light and (if matching `refract`) refraction to a dynamically added card.
 - `remove(el: HTMLElement)`: detach and release resources for a card.
 - `refresh()`: invalidate cached geometry/styles and redraw.
-- `destroy()`: tear down all listeners, observers, timers, canvases, SVG filters, and blob URLs. Call this before remounting on SPA/AJAX navigation.
+- `destroy()`: tear down all listeners, observers, timers, canvases, SVG filters, magnetic pointer, and blob URLs. Call this before remounting on SPA/AJAX navigation.
 - `setLite(on: boolean)` / `isLite()`: manually switch between full refraction and plain CSS frosted glass (persisted in `localStorage`).
+
+### iPadOS Magnetic Pointer (`initCursor` / `options.cursor`)
+
+Can be enabled via `createLiquidGlass({ cursor: ... })` or initialized standalone via `initCursor(options)`:
+
+```ts
+interface CursorOptions {
+  hideNative?: boolean;                                 // Hide OS cursor for true iPadOS pointer mode (default false)
+  defaultEffect?: "auto" | "highlight" | "lift" | "hover"; // Default snap effect (default "auto")
+  selector?: string;                                    // Snap targets (default "a, button, [role='button'], summary, label, [data-lg-cursor]")
+  ignore?: string;                                      // Excluded targets (default "[data-lg-cursor='off']")
+  textBeam?: boolean;                                   // Morph to vertical I-beam over text & inputs (default true)
+  magnetize?: boolean;                                  // Magnetically translate/scale snapped controls (default true)
+  liftScale?: number;                                   // Scale for `lift` targets (default 1.02)
+  wideHeight?: number;                                  // Height threshold where "auto" picks `hover` (default 72)
+  parallax?: number;                                    // Pointer parallax share while snapped (default 0.2)
+  maxShift?: number;                                    // Max pointer shift in px (default 8)
+  idleHideMs?: number;                                  // Auto-fade idle dot in ms (default 3000 when hideNative, else 0)
+}
+```
+
+Per-element snap effects (`data-lg-cursor`):
+- `highlight`: wraps control in a translucent glass platter and gently translates both pointer and control toward the mouse (default for buttons, links, pills).
+- `lift`: dissolves dot into a subtle sheen while lifting and subtly scaling the tile (`data-lg-lifted`).
+- `hover`: ultra-subtle spotlight for large cards without moving or scaling the card text.
+- `beam`: forces vertical I-beam text cursor.
+- `off`: skips snapping.
+- `native`: temporarily hides the custom pointer and restores the OS cursor (automatically applied over `iframe`, `select`, `input[type="range"]`, `input[type="color"]`).
+
+Per-element fine-tuning for non-standard designs:
+- `data-lg-cursor-pad="<px>"`: override snap padding (`0–24`).
+- `data-lg-cursor-radius="<px>"`: override snap corner radius.
+- `data-lg-cursor-magnet="0"`: keep visual platter without translating the element (useful for `position: fixed` controls).
+
+Safety when `hideNative: true`: the OS cursor is only hidden while a fine mouse pointer is active and `prefers-reduced-motion` is off; touch input, window blur, reduced-motion changes, native controls, or `destroy()` immediately restore the OS cursor. Wrapped multi-line inline links are automatically skipped rather than boxed.
+
+## Standard Components & Non-Standard Design Contract
+
+Core `@tw527e/liquid-glass/style.css` provides unopinionated material primitives (`.lg-bg`, `.lg-glass`, `.lg-glass--clear`, `.lg-glass--tint`, `.lg-cursor`).
+
+For standard UI building blocks, optionally import `@tw527e/liquid-glass/components.css`:
+- `.lg-card`: standard content card (`28px` uniform radius, safe for `data-lg-refract`).
+- `.lg-tile`: interactive tile (`22px` radius, pairs with `data-lg-cursor="lift"`).
+- `.lg-btn` / `.lg-pill`: glass buttons & pills (`14px` / `999px` radius; omit `data-lg-refract` so the 48px refraction band does not crowd small controls).
+- `.lg-bar`: frosted floating toolbar / navbar.
+- `.lg-field`: recessed translucent input field.
+
+**Contract for non-standard / custom designs:**
+- Apply `data-lg-refract` only to elements ≥ 80×80px with uniform corner radii and **no CSS transition on `border-radius`** (transitioning `border-radius` causes WebGL to sample the initial radius mid-transition).
+- Add `data-lg-engine="gl"` on sticky, nested-scroller, or special-positioned elements.
+- Use `data-lg-cursor*` attributes to explicitly configure pointer behavior on custom shapes.
 
 ### Background helpers
 

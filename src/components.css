@@ -1,0 +1,125 @@
+/*
+ * @tw527e/liquid-glass/components.css — optional standard components built on .lg-glass.
+ *
+ * Every component follows the library's optical & pointer contracts:
+ * - Uniform corner radii and no border-radius transitions on refracting cards.
+ * - Small controls (buttons, pills, fields) omit data-lg-refract so the 48px refraction band
+ *   does not crowd their interior.
+ */
+
+:where(:root) {
+  --lg-text: #14161c;
+  --lg-text-muted: rgb(20 22 28 / 0.72);
+  --lg-inner: rgb(255 255 255 / 0.42);
+  --lg-inner-hover: rgb(255 255 255 / 0.62);
+  --lg-focus: #9c3f14;
+  --lg-card-radius: 28px;
+  --lg-tile-radius: 22px;
+  --lg-btn-radius: 14px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :where(:root:not([data-theme="light"])) {
+    --lg-text: #f5f2ee;
+    --lg-text-muted: rgb(245 242 238 / 0.76);
+    --lg-inner: rgb(255 255 255 / 0.08);
+    --lg-inner-hover: rgb(255 255 255 / 0.15);
+    --lg-focus: #ffb27d;
+  }
+}
+
+:where(:root[data-theme="dark"]) {
+  --lg-text: #f5f2ee;
+  --lg-text-muted: rgb(245 242 238 / 0.76);
+  --lg-inner: rgb(255 255 255 / 0.08);
+  --lg-inner-hover: rgb(255 255 255 / 0.15);
+  --lg-focus: #ffb27d;
+}
+
+/* Standard content card: uniform 28px radius, safe for data-lg-refract */
+.lg-card {
+  border-radius: var(--lg-card-radius);
+  padding: 26px 28px;
+  color: var(--lg-text);
+  box-sizing: border-box;
+}
+
+/* Interactive tile: pairs with data-lg-cursor="lift" (optional data-lg-refract if >= 80x80px) */
+.lg-tile {
+  display: block;
+  border-radius: var(--lg-tile-radius);
+  padding: 20px 22px;
+  color: var(--lg-text);
+  text-decoration: none;
+  box-sizing: border-box;
+  transition: box-shadow 0.25s var(--lg-ease);
+}
+
+/* Buttons and pills: keep without data-lg-refract; pairs with highlight cursor */
+.lg-btn,
+.lg-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 0;
+  color: var(--lg-text);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+  box-sizing: border-box;
+  transition: background-color 0.2s var(--lg-ease);
+}
+
+.lg-btn {
+  border-radius: var(--lg-btn-radius);
+  padding: 10px 18px;
+}
+
+.lg-pill {
+  border-radius: 999px;
+  padding: 8px 18px;
+}
+
+.lg-btn:focus-visible,
+.lg-pill:focus-visible,
+.lg-tile:focus-visible,
+.lg-field:focus-visible {
+  outline: 2px solid var(--lg-focus);
+  outline-offset: 3px;
+}
+
+/* Navigation / floating toolbar */
+.lg-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-radius: 999px;
+  color: var(--lg-text);
+  box-sizing: border-box;
+}
+
+/* Recessed input field: pairs with text beam cursor */
+.lg-field {
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: var(--lg-btn-radius);
+  border: 1px solid var(--lg-edge-dim);
+  background: var(--lg-inner);
+  color: var(--lg-text);
+  font: inherit;
+  box-sizing: border-box;
+  transition: background-color 0.2s var(--lg-ease), border-color 0.2s var(--lg-ease);
+}
+
+.lg-field::placeholder {
+  color: var(--lg-text-muted);
+}
+
+.lg-field:focus {
+  background: var(--lg-inner-hover);
+  border-color: var(--lg-edge);
+}

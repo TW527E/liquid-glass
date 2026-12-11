@@ -16,6 +16,8 @@ export const CLS = {
   fadeRim: "lg-fade-rim",
   /** Set while the rim is faded out for a scroll. */
   scrolling: "lg-scrolling",
+  /** Set while the iPadOS pointer hides the native OS cursor. */
+  cursorHidden: "lg-cursor-hidden",
 } as const;
 
 /** Events dispatched on document (lite/full/background) or window (shift). */

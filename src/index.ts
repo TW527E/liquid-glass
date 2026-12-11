@@ -12,6 +12,7 @@
 
 import { CLS, EVT, glSupported, hardwareGpu, isChromium, isFirefox, root } from "./env";
 import { compositeFits, compositeSupported, initComposite } from "./composite";
+import { initCursor, type CursorHandle, type CursorOptions } from "./cursor";
 import { initGlass, type Background } from "./gl";
 import { initPointerLight } from "./light";
 import { initOverscroll } from "./overscroll";
@@ -19,6 +20,7 @@ import { initPerf, isLite, setLite, type PerfOptions } from "./perf";
 import { initSvg } from "./svg";
 
 export { preload, showBackground } from "./background";
+export { initCursor, type CursorEffect, type CursorHandle, type CursorOptions } from "./cursor";
 export { isLite, perfChoice, setLite } from "./perf";
 export { CLS, EVT } from "./env";
 export * as optics from "./optics";
@@ -50,11 +52,15 @@ export interface LiquidGlassOptions {
   engine?: "auto" | "composite" | "gl" | "svg";
   /** Automatic step-down settings, or false to never measure. */
   perf?: PerfOptions | false;
+  /** iPadOS-inspired magnetic pointer: true for overlay mode, CursorOptions for full config (e.g. hideNative). */
+  cursor?: boolean | CursorOptions;
 }
 
 export interface LiquidGlass {
   /** Which path is drawing: "composite", "gl", "backdrop", "mirror" or "css". */
   readonly mode: "composite" | "gl" | "backdrop" | "mirror" | "css";
+  /** Active magnetic pointer handle when `options.cursor` is enabled, else null. */
+  readonly cursor: CursorHandle | null;
   /** Start glass on a surface added after init (it needs the `.lg-glass` class). */
   add(el: HTMLElement): void;
   remove(el: HTMLElement): void;
@@ -130,6 +136,14 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
   const scrimNode = bgRoot?.querySelector(".lg-bg__scrim");
   const scrim = scrimNode instanceof HTMLElement ? scrimNode : null;
   const mapsUrl = resolveSameOriginMaps(options.maps);
+  if (
+    options.cursor !== undefined &&
+    typeof options.cursor !== "boolean" &&
+    (typeof options.cursor !== "object" || options.cursor === null)
+  ) {
+    throw new TypeError("Invalid cursor option");
+  }
+  const cursor = options.cursor ? initCursor(options.cursor === true ? {} : options.cursor) : null;
 
   const perf = options.perf !== false ? initPerf(options.perf ?? {}) : null;
   const light = initPointerLight(lit);
@@ -226,6 +240,7 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
 
   return {
     mode,
+    cursor,
     add(el) {
       if (destroyed) return;
       light.add(el);
@@ -239,6 +254,7 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     refresh() {
       if (destroyed) return;
       engines.forEach((e) => e.invalidate());
+      cursor?.refresh();
     },
     destroy() {
       if (destroyed) return;
@@ -253,6 +269,7 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
       if (wide && onWideChange) wide.removeEventListener("change", onWideChange);
       for (const e of engines) e.destroy();
       engines.length = 0;
+      cursor?.destroy();
       light.destroy();
       overscroll?.destroy();
       perf?.destroy();

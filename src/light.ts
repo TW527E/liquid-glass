@@ -44,6 +44,8 @@ export function initPointerLight(cards: Set<HTMLElement>): PointerLight {
   const reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
   /** Cards lit last time: once the light leaves, write one last time so the highlight clears. */
   const lit = new WeakSet<HTMLElement>();
+  /** Last written (mx, my) per card to avoid redundant style mutations. */
+  const lastPos = new WeakMap<HTMLElement, [number, number]>();
 
   let x = window.innerWidth * 0.3;
   let y = window.innerHeight * 0.12;
@@ -53,15 +55,29 @@ export function initPointerLight(cards: Set<HTMLElement>): PointerLight {
   let destroyed = false;
 
   const paint = () => {
+    const vh = window.innerHeight;
+    const reachSq = REACH * REACH;
+    // Phase 1: batch all layout reads before any style writes (0 forced reflows)
+    const updates: [HTMLElement, number, number, boolean][] = [];
     for (const card of cards) {
       const rect = card.getBoundingClientRect();
-      if (rect.bottom < 0 || rect.top > window.innerHeight) continue;
+      if (rect.bottom < 0 || rect.top > vh) continue;
       const dx = Math.max(rect.left - x, 0, x - rect.right);
       const dy = Math.max(rect.top - y, 0, y - rect.bottom);
-      const near = dx * dx + dy * dy < REACH * REACH;
+      const near = dx * dx + dy * dy < reachSq;
       if (!near && !lit.has(card)) continue;
-      card.style.setProperty("--mx", `${Math.round(x - rect.left)}px`);
-      card.style.setProperty("--my", `${Math.round(y - rect.top)}px`);
+      const mx = Math.round(x - rect.left);
+      const my = Math.round(y - rect.top);
+      const prev = lastPos.get(card);
+      if (!prev || prev[0] !== mx || prev[1] !== my || near !== lit.has(card)) {
+        updates.push([card, mx, my, near]);
+      }
+    }
+    // Phase 2: apply only changed style writes
+    for (const [card, mx, my, near] of updates) {
+      card.style.setProperty("--mx", `${mx}px`);
+      card.style.setProperty("--my", `${my}px`);
+      lastPos.set(card, [mx, my]);
       if (near) lit.add(card);
       else lit.delete(card);
     }

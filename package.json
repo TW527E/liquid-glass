@@ -20,6 +20,7 @@
       "import": "./dist/liquid-glass.js"
     },
     "./style.css": "./dist/liquid-glass.css",
+    "./components.css": "./dist/components.css",
     "./maps/*": "./maps/*"
   },
   "files": [
@@ -29,10 +30,10 @@
   ],
   "scripts": {
     "dev": "vite --config vite.config.ts demo",
-    "build": "vite build && node -e \"require('fs').copyFileSync('src/liquid-glass.css','dist/liquid-glass.css')\" && tsc -p tsconfig.build.json",
+    "build": "vite build && node -e \"const fs=require('fs');fs.copyFileSync('src/liquid-glass.css','dist/liquid-glass.css');fs.copyFileSync('src/components.css','dist/components.css')\" && tsc -p tsconfig.build.json",
     "check": "tsc --noEmit",
     "maps": "node scripts/make-glass-maps.mjs",
-    "prepare": "vite build && node -e \"require('fs').copyFileSync('src/liquid-glass.css','dist/liquid-glass.css')\" && tsc -p tsconfig.build.json"
+    "prepare": "vite build && node -e \"const fs=require('fs');fs.copyFileSync('src/liquid-glass.css','dist/liquid-glass.css');fs.copyFileSync('src/components.css','dist/components.css')\" && tsc -p tsconfig.build.json"
   },
   "devDependencies": {
     "typescript": "^6.0.3",

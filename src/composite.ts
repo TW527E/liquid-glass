@@ -140,13 +140,26 @@ function bend(t: number) {
 }
 const BEND = Float32Array.from({ length: 513 }, (_, i) => bend(i / 512));
 
-const smoothstep = (a: number, b: number, x: number) => {
-  const t = Math.min(Math.max((x - a) / (b - a), 0), 1);
-  return t * t * (3 - 2 * t);
-};
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+const packRGBA = LITTLE_ENDIAN
+  ? (r: number, g: number, b: number, a: number) => ((a << 24) | (b << 16) | (g << 8) | r) >>> 0
+  : (r: number, g: number, b: number, a: number) => ((r << 24) | (g << 16) | (b << 8) | a) >>> 0;
+const NEUTRAL_MAP_U32 = packRGBA(128, 128, 128, 255);
+const LIGHT_X = Math.cos((LIGHT_ANGLE * Math.PI) / 180);
+const LIGHT_Y = Math.sin((LIGHT_ANGLE * Math.PI) / 180);
 
-const blobUrl = (canvas: HTMLCanvasElement) =>
-  new Promise<string>((resolve) => canvas.toBlob((b) => resolve(b ? URL.createObjectURL(b) : ""), "image/png"));
+function encodePngBlobUrl(data: ImageData): Promise<string> {
+  if (typeof OffscreenCanvas === "function") {
+    const oc = new OffscreenCanvas(data.width, data.height);
+    oc.getContext("2d")!.putImageData(data, 0, 0);
+    return oc.convertToBlob({ type: "image/png" }).then((b) => (b ? URL.createObjectURL(b) : ""));
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = data.width;
+  canvas.height = data.height;
+  canvas.getContext("2d")!.putImageData(data, 0, 0);
+  return new Promise<string>((resolve) => canvas.toBlob((b) => resolve(b ? URL.createObjectURL(b) : ""), "image/png"));
+}
 
 interface Statics {
   map: string;
@@ -156,71 +169,199 @@ interface Statics {
 
 /**
  * Displacement map (R, G: 128 = still), band mask (alpha = share of the sharp copy) and
- * specular highlight for a w × h card. Only the band is computed; the middle stays flat.
+ * specular highlight for a w × h card. Uses Uint32Array fills for straight edges when opposite
+ * bands do not overlap (exact same math as per-pixel SDF, bit-identical output across all sizes)
+ * and encodes the 3 PNGs in parallel with clean partial-failure recovery.
  */
-async function paintStatics(w: number, h: number, radius: number, dpr: number): Promise<Statics> {
+async function paintStatics(w: number, h: number, radius: number, dpr: number): Promise<Statics | null> {
   const W = Math.max(1, Math.round(w * dpr));
   const H = Math.max(1, Math.round(h * dpr));
   const map = new ImageData(W, H);
   const mask = new ImageData(W, H);
   const spec = new ImageData(W, H);
-  for (let i = 0; i < map.data.length; i += 4) {
-    map.data[i] = map.data[i + 1] = map.data[i + 2] = 128;
-    map.data[i + 3] = 255;
-  }
-  const lx = Math.cos((LIGHT_ANGLE * Math.PI) / 180);
-  const ly = Math.sin((LIGHT_ANGLE * Math.PI) / 180);
-  const band = Math.ceil((BAND + 1) * dpr);
-  for (let py = 0; py < H; py++) {
-    const edgeRow = py < band || py >= H - band;
-    for (let px = 0; px < W; px++) {
-      // Inside rows, only the left and right bands
-      if (!edgeRow && px === band && W - band > band) px = W - band;
-      const x = (px + 0.5) / dpr - w / 2;
-      const y = (py + 0.5) / dpr - h / 2;
-      const qx = Math.abs(x) - (w / 2 - radius);
-      const qy = Math.abs(y) - (h / 2 - radius);
-      const ox = Math.max(qx, 0);
-      const oy = Math.max(qy, 0);
-      const outside = Math.hypot(ox, oy);
-      const depth = -(outside + Math.min(Math.max(qx, qy), 0) - radius);
-      if (depth >= BAND) continue;
-      let nx = 0;
-      let ny = 0;
-      if (outside > 0) {
-        nx = ox / outside;
-        ny = oy / outside;
-      } else if (qx > qy) nx = 1;
-      else ny = 1;
-      nx *= x < 0 ? -1 : 1;
-      ny *= y < 0 ? -1 : 1;
-      const i = (py * W + px) * 4;
-      const k = BEND[Math.round((Math.max(depth, 0) / BAND) * 512)];
-      // feDisplacementMap samples at P + scale × (C − 0.5); the shader at P − n × k × STRENGTH
-      map.data[i] = Math.round(128 - nx * k * 127);
-      map.data[i + 1] = Math.round(128 - ny * k * 127);
-      // Frost share as the shader: mix(1 − EDGE, 1, smoothstep(0, BAND, depth)); sharp is the rest
-      mask.data[i + 3] = Math.round(EDGE * (1 - smoothstep(0, BAND, depth)) * 255);
-      const d = Math.max(depth, 0);
-      const crisp = Math.max(0, 1 - d / SPECULAR_WIDTH);
-      const glow = Math.max(0, 1 - d / (SPECULAR_WIDTH * 5));
-      const rim = SPECULAR * (crisp * crisp + 0.3 * glow * glow);
-      const facing = nx * lx + ny * ly;
-      const shade = 0.12 + 0.88 * (facing > 0 ? facing : -0.4 * facing);
-      spec.data[i] = spec.data[i + 1] = spec.data[i + 2] = 255;
-      spec.data[i + 3] = Math.round(Math.min(1, rim * shade) * 255);
+  const map32 = new Uint32Array(map.data.buffer);
+  const mask32 = new Uint32Array(mask.data.buffer);
+  const spec32 = new Uint32Array(spec.data.buffer);
+  map32.fill(NEUTRAL_MAP_U32);
+
+  const halfW = w * 0.5;
+  const halfH = h * 0.5;
+  const innerW = halfW - radius;
+  const innerH = halfH - radius;
+  const invDpr = 1 / dpr;
+  const band = Math.min(Math.ceil((BAND + 1) * dpr), Math.ceil(Math.max(W, H) * 0.5));
+  const cornerMargin = Math.ceil((Math.max(radius, BAND) + 1) * dpr);
+  const invBand = 1 / BAND;
+  const invSpecW = 1 / SPECULAR_WIDTH;
+  const invSpecGlow = 1 / (SPECULAR_WIDTH * 5);
+
+  const computePixel = (depth: number, nx: number, ny: number): [number, number, number] => {
+    const d = depth > 0 ? depth : 0;
+    const k = BEND[Math.round(d * invBand * 512)];
+    const r = Math.round(128 - nx * k * 127);
+    const g = Math.round(128 - ny * k * 127);
+    const t = d * invBand;
+    const ss = t >= 1 ? 1 : t * t * (3 - 2 * t);
+    const ma = Math.round(EDGE * (1 - ss) * 255);
+    const crisp = d < SPECULAR_WIDTH ? 1 - d * invSpecW : 0;
+    const glow = d < SPECULAR_WIDTH * 5 ? 1 - d * invSpecGlow : 0;
+    const rim = SPECULAR * (crisp * crisp + 0.3 * glow * glow);
+    const facing = nx * LIGHT_X + ny * LIGHT_Y;
+    const shade = 0.12 + 0.88 * (facing > 0 ? facing : -0.4 * facing);
+    const sa = Math.round((rim * shade < 1 ? rim * shade : 1) * 255);
+    return [packRGBA(r, g, 128, 255), packRGBA(0, 0, 0, ma), packRGBA(255, 255, 255, sa)];
+  };
+
+  const paintPoint = (py: number, px: number) => {
+    const x = (px + 0.5) * invDpr - halfW;
+    const y = (py + 0.5) * invDpr - halfH;
+    const qx = (x < 0 ? -x : x) - innerW;
+    const qy = (y < 0 ? -y : y) - innerH;
+    const ox = qx > 0 ? qx : 0;
+    const oy = qy > 0 ? qy : 0;
+    const outside = ox > 0 || oy > 0 ? Math.sqrt(ox * ox + oy * oy) : 0;
+    const m = qx > qy ? qx : qy;
+    const depth = -(outside + (m < 0 ? m : 0) - radius);
+    if (depth >= BAND) return;
+    let nx = 0;
+    let ny = 0;
+    if (outside > 0) {
+      nx = ox / outside;
+      ny = oy / outside;
+    } else if (qx > qy) nx = 1;
+    else ny = 1;
+    if (x < 0) nx = -nx;
+    if (y < 0) ny = -ny;
+    const idx = py * W + px;
+    const d = depth > 0 ? depth : 0;
+    const k = BEND[Math.round(d * invBand * 512)];
+    map32[idx] = packRGBA(Math.round(128 - nx * k * 127), Math.round(128 - ny * k * 127), 128, 255);
+    const t = d * invBand;
+    const ss = t >= 1 ? 1 : t * t * (3 - 2 * t);
+    mask32[idx] = packRGBA(0, 0, 0, Math.round(EDGE * (1 - ss) * 255));
+    const crisp = d < SPECULAR_WIDTH ? 1 - d * invSpecW : 0;
+    const glow = d < SPECULAR_WIDTH * 5 ? 1 - d * invSpecGlow : 0;
+    const rim = SPECULAR * (crisp * crisp + 0.3 * glow * glow);
+    const facing = nx * LIGHT_X + ny * LIGHT_Y;
+    const shade = 0.12 + 0.88 * (facing > 0 ? facing : -0.4 * facing);
+    spec32[idx] = packRGBA(255, 255, 255, Math.round((rim * shade < 1 ? rim * shade : 1) * 255));
+  };
+
+  // Only take the straight-edge fast path when opposite edges & corners do not overlap
+  const canFastX = W > cornerMargin * 2 && W > band * 2;
+  const canFastY = H > cornerMargin * 2 && H > band * 2;
+
+  if (!canFastX && !canFastY) {
+    // Small/narrow card where bands overlap: exact per-pixel SDF loop
+    for (let py = 0; py < H; py++) {
+      const edgeRow = py < band || py >= H - band;
+      for (let px = 0; px < W; px++) {
+        if (!edgeRow && px === band && W - band > band) px = W - band;
+        paintPoint(py, px);
+      }
+    }
+  } else {
+    const topEnd = Math.min(band, H);
+    const botStart = Math.max(topEnd, H - band);
+    const midXStart = cornerMargin;
+    const midXEnd = W - cornerMargin;
+
+    // Top & bottom band rows
+    for (let py = 0; py < H; py++) {
+      if (py === topEnd && botStart > topEnd) py = botStart;
+      if (py >= H) break;
+      const rowOff = py * W;
+      if (canFastX && canFastY) {
+        const y = (py + 0.5) * invDpr - halfH;
+        const ay = y < 0 ? -y : y;
+        const depth = halfH - ay;
+        if (depth < BAND) {
+          const ny = y < 0 ? -1 : 1;
+          const [mv, mkv, sv] = computePixel(depth, 0, ny);
+          map32.fill(mv, rowOff + midXStart, rowOff + midXEnd);
+          mask32.fill(mkv, rowOff + midXStart, rowOff + midXEnd);
+          spec32.fill(sv, rowOff + midXStart, rowOff + midXEnd);
+        }
+        for (let px = 0; px < midXStart; px++) paintPoint(py, px);
+        for (let px = midXEnd; px < W; px++) paintPoint(py, px);
+      } else {
+        for (let px = 0; px < W; px++) paintPoint(py, px);
+      }
+    }
+
+    // Middle rows between topEnd and botStart
+    if (botStart > topEnd) {
+      const leftBand = Math.min(band, W);
+      const rightStart = Math.max(leftBand, W - band);
+      const rightLen = W - rightStart;
+
+      if (canFastX && canFastY && rightStart >= leftBand) {
+        const straightStart = Math.max(topEnd, cornerMargin);
+        const straightEnd = Math.min(botStart, H - cornerMargin);
+        if (straightEnd > straightStart && leftBand > 0) {
+          const lMap = new Uint32Array(leftBand).fill(NEUTRAL_MAP_U32);
+          const lMask = new Uint32Array(leftBand);
+          const lSpec = new Uint32Array(leftBand);
+          for (let px = 0; px < leftBand; px++) {
+            const depth = (px + 0.5) * invDpr;
+            if (depth >= BAND) continue;
+            const [mv, mkv, sv] = computePixel(depth, -1, 0);
+            lMap[px] = mv;
+            lMask[px] = mkv;
+            lSpec[px] = sv;
+          }
+          const rMap = new Uint32Array(rightLen).fill(NEUTRAL_MAP_U32);
+          const rMask = new Uint32Array(rightLen);
+          const rSpec = new Uint32Array(rightLen);
+          for (let j = 0; j < rightLen; j++) {
+            const px = rightStart + j;
+            const depth = w - (px + 0.5) * invDpr;
+            if (depth >= BAND) continue;
+            const [mv, mkv, sv] = computePixel(depth, 1, 0);
+            rMap[j] = mv;
+            rMask[j] = mkv;
+            rSpec[j] = sv;
+          }
+          for (let py = straightStart; py < straightEnd; py++) {
+            const rowOff = py * W;
+            map32.set(lMap, rowOff);
+            mask32.set(lMask, rowOff);
+            spec32.set(lSpec, rowOff);
+            if (rightLen > 0) {
+              map32.set(rMap, rowOff + rightStart);
+              mask32.set(rMask, rowOff + rightStart);
+              spec32.set(rSpec, rowOff + rightStart);
+            }
+          }
+        }
+        for (let py = topEnd; py < straightStart; py++) {
+          for (let px = 0; px < leftBand; px++) paintPoint(py, px);
+          for (let px = rightStart; px < W; px++) paintPoint(py, px);
+        }
+        for (let py = Math.max(topEnd, straightEnd); py < botStart; py++) {
+          for (let px = 0; px < leftBand; px++) paintPoint(py, px);
+          for (let px = rightStart; px < W; px++) paintPoint(py, px);
+        }
+      } else {
+        for (let py = topEnd; py < botStart; py++) {
+          for (let px = 0; px < leftBand; px++) paintPoint(py, px);
+          for (let px = rightStart; px < W; px++) paintPoint(py, px);
+        }
+      }
     }
   }
-  const canvas = document.createElement("canvas");
-  canvas.width = W;
-  canvas.height = H;
-  const ctx = canvas.getContext("2d")!;
-  const out: string[] = [];
-  for (const data of [map, mask, spec]) {
-    ctx.putImageData(data, 0, 0);
-    out.push(await blobUrl(canvas));
+
+  const settled = await Promise.allSettled([
+    encodePngBlobUrl(map),
+    encodePngBlobUrl(mask),
+    encodePngBlobUrl(spec),
+  ]);
+  const urls = settled.map((r) => (r.status === "fulfilled" ? r.value : ""));
+  if (urls.some((u) => !u)) {
+    for (const u of urls) if (u) URL.revokeObjectURL(u);
+    return null;
   }
-  return { map: out[0], mask: out[1], spec: out[2] };
+  return { map: urls[0], mask: urls[1], spec: urls[2] };
 }
 
 interface Layer {
@@ -239,8 +380,9 @@ interface Pane {
   scrim: HTMLElement;
   spec: HTMLElement;
   key: string;
-  statics?: Statics;
+  staticsKey?: string;
   anims: Animation[];
+  animScroll: number;
   fixed: boolean;
   alive: boolean;
   overBudget: boolean;
@@ -286,13 +428,21 @@ export function initComposite(
   const { img: bgImg, root: bgRoot, scrim: bgScrim } = bg;
   const panes = new Map<HTMLElement, Pane>();
   const frostUrls = new Map<number, string>();
-  const pendingRevokes = new Map<number, Statics>();
+  interface CachedStatics {
+    promise: Promise<Statics | null>;
+    value?: Statics;
+    refs: number;
+    cancelled?: boolean;
+    revokeTimer?: number;
+  }
+  // Share computed displacement/mask/specular blobs across same-sized cards (ref-counted)
+  const staticsCache = new Map<string, CachedStatics>();
   let frostFor = "";
   let frostGen = 0;
   let taintedFor = "";
   let destroyed = false;
   let totalPixels = 0;
-  // Serialize paintStatics so at most one card allocates transient ImageData buffers at a time
+  // Serialize cold paintStatics calls so at most one card allocates transient ImageData buffers at a time
   let paintChain: Promise<void> = Promise.resolve();
   const dpr = () => Math.min(window.devicePixelRatio || 1, MAX_DPR);
 
@@ -300,17 +450,81 @@ export function initComposite(
     for (const url of Object.values(statics)) if (url) URL.revokeObjectURL(url);
   };
 
+  const acquireStatics = (key: string, w: number, h: number, radius: number, ratio: number): Promise<Statics | null> => {
+    let entry = staticsCache.get(key);
+    if (entry && !entry.cancelled) {
+      if (entry.revokeTimer !== undefined) {
+        clearTimeout(entry.revokeTimer);
+        entry.revokeTimer = undefined;
+      }
+      entry.refs++;
+      return entry.promise;
+    }
+    const local: CachedStatics = {
+      promise: Promise.resolve(null),
+      refs: 1,
+    };
+    local.promise = new Promise<Statics | null>((resolve) => {
+      paintChain = paintChain
+        .then(async () => {
+          // Skip work entirely if destroyed or already unreferenced before its turn
+          if (destroyed || local.cancelled || local.refs <= 0) {
+            resolve(null);
+            return;
+          }
+          const s = await paintStatics(w, h, radius, ratio);
+          if (!s || destroyed || local.cancelled || local.refs <= 0) {
+            if (s) revokeStatics(s);
+            if (staticsCache.get(key) === local) staticsCache.delete(key);
+            resolve(null);
+            return;
+          }
+          local.value = s;
+          resolve(s);
+        })
+        .catch(() => {
+          if (staticsCache.get(key) === local) staticsCache.delete(key);
+          resolve(null);
+        });
+    });
+    staticsCache.set(key, local);
+    return local.promise;
+  };
+
+  const releaseStatics = (key: string | undefined, immediate = false) => {
+    if (!key) return;
+    const entry = staticsCache.get(key);
+    if (!entry) return;
+    entry.refs--;
+    if (entry.refs > 0) return;
+    const cleanup = () => {
+      entry.cancelled = true;
+      if (staticsCache.get(key) === entry) staticsCache.delete(key);
+      if (entry.value) {
+        revokeStatics(entry.value);
+        entry.value = undefined;
+      }
+    };
+    if (immediate || destroyed) {
+      if (entry.revokeTimer !== undefined) clearTimeout(entry.revokeTimer);
+      cleanup();
+    } else {
+      entry.revokeTimer = window.setTimeout(cleanup, 1000);
+    }
+  };
+
   const clearPaneVisuals = (pane: Pane) => {
     for (const anim of pane.anims) anim.cancel();
     pane.anims = [];
+    pane.animScroll = -1;
     for (const layer of [pane.frost, pane.sharp]) {
       layer.filter?.remove();
       layer.filter = undefined;
       layer.wrap.style.filter = "";
     }
-    if (pane.statics) {
-      revokeStatics(pane.statics);
-      pane.statics = undefined;
+    if (pane.staticsKey) {
+      releaseStatics(pane.staticsKey);
+      pane.staticsKey = undefined;
     }
     delete pane.card.dataset.refractReady;
     totalPixels = Math.max(0, totalPixels - pane.pixels);
@@ -330,7 +544,7 @@ export function initComposite(
     box.append(frost.wrap, sharp.wrap, scrim, spec);
     if (shown) box.style.setProperty("--lg-shift", `${shown}px`);
     card.prepend(box);
-    return { card, box, frost, sharp, scrim, spec, key: "", anims: [], fixed: false, alive: true, overBudget: false, pixels: 0 };
+    return { card, box, frost, sharp, scrim, spec, key: "", anims: [], animScroll: -1, fixed: false, alive: true, overBudget: false, pixels: 0 };
   };
 
   /**
@@ -371,15 +585,20 @@ export function initComposite(
     pane.key = key;
     totalPixels = projectedTotal;
     pane.pixels = area;
-    paintChain = paintChain.then(async () => {
-      if (destroyed || !pane.alive || pane.overBudget || pane.key !== key) return;
-      const statics = await paintStatics(w, h, radius, ratio);
-      if (destroyed || !pane.alive || pane.overBudget || pane.key !== key) {
-        revokeStatics(statics);
+    acquireStatics(key, w, h, radius, ratio).then((statics) => {
+      if (!statics) {
+        if (!destroyed && pane.alive && pane.key === key) {
+          pane.key = "";
+          clearPaneVisuals(pane);
+        }
         return;
       }
-      const old = pane.statics;
-      pane.statics = statics;
+      if (destroyed || !pane.alive || pane.overBudget || pane.key !== key) {
+        releaseStatics(key, true);
+        return;
+      }
+      const oldKey = pane.staticsKey;
+      pane.staticsKey = key;
       for (const layer of [pane.frost, pane.sharp]) {
         layer.filter?.remove();
         layer.filter = buildFilter(w, layer === pane.sharp);
@@ -396,36 +615,32 @@ export function initComposite(
       requestAnimationFrame(() => {
         if (!destroyed && pane.alive) syncPane(pane);
       });
-      if (old) {
-        const timer = window.setTimeout(() => {
-          pendingRevokes.delete(timer);
-          revokeStatics(old);
-        }, 1000);
-        pendingRevokes.set(timer, old);
-      }
+      if (oldKey) releaseStatics(oldKey);
     });
   };
 
   /** Where the copies sit: the background's box relative to the card, minus the scroll. */
   let timeline: Timeline | null = null;
   let maxScroll = -1;
-  const place = (pane: Pane) => {
-    const box = bgRoot.getBoundingClientRect();
-    const rect = pane.card.getBoundingClientRect();
-    const shift = currentShift();
-    pane.fixed = isFixed(pane.card);
+  const applyPlace = (pane: Pane, box: DOMRect, rect: DOMRect, fixed: boolean, scrollY: number, shift: number) => {
+    const fixedChanged = pane.fixed !== fixed;
+    pane.fixed = fixed;
     const x = box.left - rect.left - pane.card.clientLeft;
     // Fixed cards do not scroll; the rest are placed as at scroll 0, and the timeline adds the scroll
-    const y = pane.fixed
+    const y = fixed
       ? box.top - rect.top - pane.card.clientTop
-      : box.top - (rect.top + window.scrollY - shift) - pane.card.clientTop;
-    for (const anim of pane.anims) anim.cancel();
-    pane.anims = [];
+      : box.top - (rect.top + scrollY - shift) - pane.card.clientTop;
+    const needAnim = fixedChanged || pane.animScroll !== maxScroll || (!fixed && !pane.anims.length && !!timeline);
+    if (needAnim) {
+      for (const anim of pane.anims) anim.cancel();
+      pane.anims = [];
+      pane.animScroll = maxScroll;
+    }
     for (const { track } of [pane.frost, pane.sharp]) {
       track.style.width = `${box.width}px`;
       track.style.height = `${box.height}px`;
-      track.style.translate = pane.fixed ? `${x}px ${y}px` : `${x}px calc(${y}px - var(--lg-shift, 0px))`;
-      if (!pane.fixed && timeline) {
+      track.style.translate = fixed ? `${x}px ${y}px` : `${x}px calc(${y}px - var(--lg-shift, 0px))`;
+      if (needAnim && !fixed && timeline) {
         pane.anims.push(
           track.animate([{ transform: "translateY(0px)" }, { transform: `translateY(${maxScroll}px)` }], {
             timeline,
@@ -437,13 +652,31 @@ export function initComposite(
     }
   };
 
+  const place = (pane: Pane) => {
+    const box = bgRoot.getBoundingClientRect();
+    const rect = pane.card.getBoundingClientRect();
+    const fixed = isFixed(pane.card);
+    applyPlace(pane, box, rect, fixed, window.scrollY, currentShift());
+  };
+
   const placeAll = () => {
+    // Phase 1: batch all layout reads before any DOM writes (prevents N forced reflows)
     const max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     if (max !== maxScroll || !timeline) {
       maxScroll = max;
       timeline = ScrollTimelineCtor ? new ScrollTimelineCtor({ source: document.documentElement, axis: "block" }) : null;
     }
-    for (const pane of panes.values()) place(pane);
+    const box = bgRoot.getBoundingClientRect();
+    const scrollY = window.scrollY;
+    const shift = currentShift();
+    const snaps: [Pane, DOMRect, boolean][] = [];
+    for (const pane of panes.values()) {
+      snaps.push([pane, pane.card.getBoundingClientRect(), isFixed(pane.card)]);
+    }
+    // Phase 2: apply all style & animation writes
+    for (const [pane, rect, fixed] of snaps) {
+      applyPlace(pane, box, rect, fixed, scrollY, shift);
+    }
   };
 
   /** The copies' images: the background itself and its frost per blur radius. */
@@ -651,11 +884,6 @@ export function initComposite(
       destroyed = true;
       cancelAnimationFrame(pending);
       pending = 0;
-      for (const [timer, statics] of pendingRevokes) {
-        clearTimeout(timer);
-        revokeStatics(statics);
-      }
-      pendingRevokes.clear();
       resize.disconnect();
       imgObserver.disconnect();
       rootObserver.disconnect();
@@ -666,6 +894,15 @@ export function initComposite(
       bgImg.removeEventListener("load", onImgLoad);
       bgScrim.removeEventListener("transitionrun", scrims);
       for (const card of [...panes.keys()]) detach(card);
+      for (const entry of staticsCache.values()) {
+        entry.cancelled = true;
+        if (entry.revokeTimer !== undefined) clearTimeout(entry.revokeTimer);
+        if (entry.value) {
+          revokeStatics(entry.value);
+          entry.value = undefined;
+        }
+      }
+      staticsCache.clear();
       for (const url of frostUrls.values()) if (url) URL.revokeObjectURL(url);
       frostUrls.clear();
       targets.clear();

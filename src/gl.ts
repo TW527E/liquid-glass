@@ -46,6 +46,8 @@ const MAX_FROST_LAYER_PIXELS = 16_000_000;
 const MAX_BLUR_PX = 64;
 const MAX_BLUR_VARIANTS = 8;
 const MAX_CARDS = 64;
+const LIGHT_X = Math.cos((LIGHT_ANGLE * Math.PI) / 180);
+const LIGHT_Y = Math.sin((LIGHT_ANGLE * Math.PI) / 180);
 
 function fitBudget(w: number, h: number, maxDim: number, maxPixels: number): [number, number, number] {
   let scale = 1;
@@ -176,7 +178,8 @@ void main() {
   if (uFlip > 0.5) uv.y = 1.0 - uv.y;
   vec4 sum = vec4(0.0);
   float total = 0.0;
-  for (int i = -24; i <= 24; i++) {
+  // uSigma is always <= 3.0 (downscaled so sigmaImg / f <= 3), so 3 * uSigma <= 9.0
+  for (int i = -9; i <= 9; i++) {
     float x = float(i);
     if (abs(x) > uSigma * 3.0) continue;
     float w = exp(-x * x / (2.0 * uSigma * uSigma));
@@ -286,53 +289,131 @@ function texture(gl: WebGLRenderingContext, src: TexImageSource | null, w = 0, h
 
 export type BakeResult = { ok: true; canvas: HTMLCanvasElement } | { ok: false; reason: "tainted" | "unavailable" };
 
-/** Blur and saturate a downscaled background into a 2D canvas, with a throwaway WebGL context. */
-function bake(small: HTMLCanvasElement, sigma: number): BakeResult {
-  const w = small.width;
-  const h = small.height;
-  const glCanvas = document.createElement("canvas");
-  glCanvas.width = w;
-  glCanvas.height = h;
-  const gl = glCanvas.getContext("webgl", { alpha: false, antialias: false });
-  if (!gl) return { ok: false, reason: "unavailable" };
+/** Reusable offscreen WebGL context for GAUSS blurs; auto-releases after 2s idle so it holds 0 contexts at rest. */
+interface BakerState {
+  canvas: HTMLCanvasElement;
+  gl: WebGLRenderingContext;
+  program: WebGLProgram;
+  fbo: WebGLFramebuffer;
+  input: WebGLTexture;
+  tmp: WebGLTexture;
+  tmpW: number;
+  tmpH: number;
+  uSrc: WebGLUniformLocation | null;
+  uSize: WebGLUniformLocation | null;
+  uDir: WebGLUniformLocation | null;
+  uSigma: WebGLUniformLocation | null;
+  uSat: WebGLUniformLocation | null;
+  uFlip: WebGLUniformLocation | null;
+}
+
+let baker: BakerState | null = null;
+let bakerIdleTimer = 0;
+
+function releaseBaker() {
+  clearTimeout(bakerIdleTimer);
+  bakerIdleTimer = 0;
+  if (!baker) return;
+  baker.gl.getExtension("WEBGL_lose_context")?.loseContext();
+  baker = null;
+}
+
+function getBaker(): BakerState | null {
+  clearTimeout(bakerIdleTimer);
+  bakerIdleTimer = window.setTimeout(releaseBaker, 2000);
+  if (baker && !baker.gl.isContextLost()) return baker;
+  baker = null;
+  const canvas = document.createElement("canvas");
+  const gl = canvas.getContext("webgl", { alpha: false, antialias: false });
+  if (!gl) return null;
   try {
     const program = compile(gl, GAUSS);
     fullscreen(gl);
     gl.useProgram(program);
     const u = (name: string) => gl.getUniformLocation(program, name);
-    gl.uniform1i(u("uSrc"), 0);
-    gl.uniform2f(u("uSize"), w, h);
-    gl.uniform1f(u("uSigma"), sigma);
+    const fbo = gl.createFramebuffer()!;
+    const input = texture(gl, null, 1, 1);
+    const tmp = texture(gl, null, 1, 1);
+    const uSrc = u("uSrc");
+    gl.uniform1i(uSrc, 0);
+    baker = {
+      canvas,
+      gl,
+      program,
+      fbo,
+      input,
+      tmp,
+      tmpW: 1,
+      tmpH: 1,
+      uSrc,
+      uSize: u("uSize"),
+      uDir: u("uDir"),
+      uSigma: u("uSigma"),
+      uSat: u("uSat"),
+      uFlip: u("uFlip"),
+    };
+    return baker;
+  } catch {
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return null;
+  }
+}
+
+/** Blur and saturate a downscaled background into a 2D canvas, reusing one short-lived WebGL context. */
+function bake(small: HTMLCanvasElement, sigma: number): BakeResult {
+  const w = small.width;
+  const h = small.height;
+  const b = getBaker();
+  if (!b) return { ok: false, reason: "unavailable" };
+  const { gl } = b;
+  try {
+    if (b.canvas.width !== w || b.canvas.height !== h) {
+      b.canvas.width = w;
+      b.canvas.height = h;
+    }
+    gl.useProgram(b.program);
+    gl.uniform2f(b.uSize, w, h);
+    gl.uniform1f(b.uSigma, sigma);
     gl.viewport(0, 0, w, h);
-    const input = texture(gl, small);
-    const tmp = texture(gl, null, w, h);
-    const fbo = gl.createFramebuffer();
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, b.input);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, small);
+
+    if (b.tmpW !== w || b.tmpH !== h) {
+      gl.bindTexture(gl.TEXTURE_2D, b.tmp);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      b.tmpW = w;
+      b.tmpH = h;
+    }
+
     // Horizontal: into the temporary texture
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tmp, 0);
-    gl.bindTexture(gl.TEXTURE_2D, input);
-    gl.uniform2f(u("uDir"), 1, 0);
-    gl.uniform1f(u("uSat"), 1);
-    gl.uniform1f(u("uFlip"), 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, b.fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, b.tmp, 0);
+    gl.bindTexture(gl.TEXTURE_2D, b.input);
+    gl.uniform2f(b.uDir, 1, 0);
+    gl.uniform1f(b.uSat, 1);
+    gl.uniform1f(b.uFlip, 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+
     // Vertical: onto the canvas, saturating. WebGL runs bottom-up, so flip while drawing
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.bindTexture(gl.TEXTURE_2D, tmp);
-    gl.uniform2f(u("uDir"), 0, 1);
-    gl.uniform1f(u("uSat"), SATURATE);
-    gl.uniform1f(u("uFlip"), 1);
+    gl.bindTexture(gl.TEXTURE_2D, b.tmp);
+    gl.uniform2f(b.uDir, 0, 1);
+    gl.uniform1f(b.uSat, SATURATE);
+    gl.uniform1f(b.uFlip, 1);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+
     const out = document.createElement("canvas");
     out.width = w;
     out.height = h;
     // Copy in the same task, while the WebGL drawing buffer still holds the image
-    out.getContext("2d")!.drawImage(glCanvas, 0, 0);
+    out.getContext("2d")!.drawImage(b.canvas, 0, 0);
     return { ok: true, canvas: out };
   } catch (e) {
     const isSecurity = e instanceof DOMException && e.name === "SecurityError";
+    if (!isSecurity) releaseBaker();
     return { ok: false, reason: isSecurity ? "tainted" : "unavailable" };
-  } finally {
-    gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
 }
 
@@ -348,6 +429,7 @@ export function bakeFrostChecked(img: HTMLImageElement, blur: number): BakeResul
   const f = Math.max(1, sigmaImg / 3);
   const [sw, sh, extra] = fitBudget(img.naturalWidth / f, img.naturalHeight / f, MAX_FROST_DIM, MAX_FROST_PIXELS);
   try {
+    // Always use a fresh canvas so neither transparent pixels nor cross-origin taint leak across images/instances
     const small = document.createElement("canvas");
     small.width = sw;
     small.height = sh;
@@ -413,6 +495,28 @@ class Renderer {
     this.sharp = null;
     this.sharpKey = "";
     this.blurs.clear();
+    // Upload constant uniforms once per context instead of per card per frame
+    gl.useProgram(this.program);
+    gl.uniform1i(this.u("uSharp"), 0);
+    gl.uniform1i(this.u("uBlur"), 1);
+    gl.uniform1f(this.u("uBand"), BAND);
+    gl.uniform1f(this.u("uStrength"), STRENGTH);
+    gl.uniform1f(this.u("uChroma"), CHROMA);
+    gl.uniform1f(this.u("uEdge"), EDGE);
+    gl.uniform1f(this.u("uSpec"), SPECULAR);
+    gl.uniform2f(this.u("uLight"), LIGHT_X, LIGHT_Y);
+    gl.clearColor(0, 0, 0, 0);
+  }
+
+  /** Upload per-frame scene uniforms once before drawing all cards in the frame. */
+  beginFrame(scene: Scene) {
+    const gl = this.gl;
+    if (!gl || !this.program) return;
+    gl.useProgram(this.program);
+    gl.uniform3f(this.u("uU"), scene.u[0], scene.u[1], scene.u[2]);
+    gl.uniform3f(this.u("uV"), scene.v[0], scene.v[1], scene.v[2]);
+    gl.uniform3f(this.u("uPage"), scene.page[0], scene.page[1], scene.page[2]);
+    gl.uniform4f(this.u("uScrim"), scene.scrim[0], scene.scrim[1], scene.scrim[2], scene.scrim[3]);
   }
 
   u(name: string) {
@@ -608,11 +712,23 @@ class Pane {
     this.drawn = "";
   }
 
+  /** Pre-read layout snapshot to avoid interleaving DOM reads and writes across cards. */
+  readMetrics(): { rect: DOMRect; probe: DOMRect; cw: number; ch: number; cl: number; ct: number; clientW: number } {
+    return {
+      rect: this.card.getBoundingClientRect(),
+      probe: this.fixedProbe.getBoundingClientRect(),
+      cw: this.card.offsetWidth,
+      ch: this.card.offsetHeight,
+      cl: this.card.clientLeft,
+      ct: this.card.clientTop,
+      clientW: this.card.clientWidth,
+    };
+  }
+
   /** Keeps the frost on the background while the rim is faded out (scrolling, nothing redrawn). */
-  follow(scene: Scene) {
+  follow(scene: Scene, m: ReturnType<Pane["readMetrics"]>) {
     if (this.opaque) return;
-    const rect = this.card.getBoundingClientRect();
-    if (this.gate(rect)) this.place(scene, rect);
+    if (this.gate(m.rect)) this.place(scene, m);
   }
 
   /**
@@ -633,14 +749,14 @@ class Pane {
   }
 
   /** Lines the frost up with the background: fixed where possible, else moved with the card. */
-  private place(scene: Scene, rect: DOMRect) {
-    const probe = this.fixedProbe.getBoundingClientRect();
+  private place(scene: Scene, m: ReturnType<Pane["readMetrics"]>) {
+    const { rect, probe, cl, ct, clientW } = m;
     const fixed = Math.abs(probe.left) < 0.5 && Math.abs(probe.top) < 0.5;
     const { bg, img } = scene;
     // The window on screen: the card's column, the background's full height. Fixed coordinates
     // leave out the overscroll bounce, which the card's own box includes.
-    const x = fixed ? rect.left + this.card.clientLeft - scene.over.x : bg.left;
-    const w = fixed ? this.card.clientWidth : bg.width;
+    const x = fixed ? rect.left + cl - scene.over.x : bg.left;
+    const w = fixed ? clientW : bg.width;
     const y = bg.top;
     const h = bg.height;
     const mx = img.width * DRIFT_MARGIN;
@@ -671,7 +787,7 @@ class Pane {
     }
     fs.transform = fixed
       ? ""
-      : `translate(${bg.left + scene.over.x - rect.left - this.card.clientLeft}px, ${bg.top + scene.over.y - rect.top - this.card.clientTop}px)`;
+      : `translate(${bg.left + scene.over.x - rect.left - cl}px, ${bg.top + scene.over.y - rect.top - ct}px)`;
     this.animateDrift(img.width, img.height);
   }
 
@@ -699,18 +815,23 @@ class Pane {
   }
 
   /** Returns whether anything was drawn. */
-  draw(r: Renderer, scene: Scene, blurPx: number, radius: number, onTainted: () => void): boolean {
+  draw(
+    r: Renderer,
+    scene: Scene,
+    m: ReturnType<Pane["readMetrics"]>,
+    vh: number,
+    dpr: number,
+    blurPx: number,
+    radius: number,
+    onTainted: () => void,
+  ): boolean {
     if (r.lost || !r.gl) return false;
-    const rect = this.card.getBoundingClientRect();
-    const vh = window.innerHeight;
+    const { rect, cw, ch } = m;
     // Cards just outside the viewport are kept up to date too, so one scrolled in by the
     // compositor before this loop runs never shows a stale frame
     this.gate(rect);
     if (rect.bottom < -vh * OVERDRAW || rect.top > vh * (1 + OVERDRAW)) return false;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
-    const cw = this.card.offsetWidth;
-    const ch = this.card.offsetHeight;
     // The card's full pixel grid, exactly as a canvas covering the whole card would have it
     const fullW = Math.round(cw * dpr);
     const fullH = Math.round(ch * dpr);
@@ -725,13 +846,7 @@ class Pane {
     const h = Math.max(0, y1 - y0);
 
     // Oversized cards fall back to CSS frosted glass
-    if (
-      cw <= 0 ||
-      ch <= 0 ||
-      w > r.maxTex ||
-      h > r.maxTex ||
-      w * h > MAX_CANVAS_PIXELS
-    ) {
+    if (cw <= 0 || ch <= 0 || w > r.maxTex || h > r.maxTex || w * h > MAX_CANVAS_PIXELS) {
       this.lose();
       return false;
     }
@@ -771,7 +886,7 @@ class Pane {
     const frostOverBudget = frostLayerW * frostLayerH * dpr * dpr > MAX_FROST_LAYER_PIXELS;
     const opaque = !scene.source || !this.frostReady(scene.source, blurPx) || scaled || frostOverBudget;
     this.frost.style.visibility = opaque ? "hidden" : "";
-    if (!opaque) this.place(scene, rect);
+    if (!opaque) this.place(scene, m);
     this.opaque = opaque;
     this.box.toggleAttribute("data-opaque", opaque);
 
@@ -787,7 +902,6 @@ class Pane {
 
     const gl = r.gl;
     r.fit(w, h);
-    r.use();
     if (!bound) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, null);
@@ -795,8 +909,6 @@ class Pane {
       gl.bindTexture(gl.TEXTURE_2D, null);
     }
     gl.viewport(0, 0, w, h);
-    gl.uniform1i(r.u("uSharp"), 0);
-    gl.uniform1i(r.u("uBlur"), 1);
     gl.uniform2f(r.u("uCanvas"), w, h);
     gl.uniform1f(r.u("uDpr"), scale);
     gl.uniform2f(r.u("uOffset"), 0, y0);
@@ -804,22 +916,10 @@ class Pane {
     gl.uniform2f(r.u("uSize"), cw, ch);
     gl.uniform1f(r.u("uRadius"), radius);
     gl.uniform2f(r.u("uOrigin"), rect.left, rect.top);
-    gl.uniform3f(r.u("uU"), ...scene.u);
-    gl.uniform3f(r.u("uV"), ...scene.v);
-    gl.uniform3f(r.u("uPage"), scene.page[0], scene.page[1], scene.page[2]);
-    gl.uniform4f(r.u("uScrim"), ...scene.scrim);
     gl.uniform1f(r.u("uImgAlpha"), bound ? scene.imgAlpha : 0);
     gl.uniform1f(r.u("uOpaque"), opaque ? 1 : 0);
-    gl.uniform1f(r.u("uBand"), BAND);
-    gl.uniform1f(r.u("uStrength"), STRENGTH);
-    gl.uniform1f(r.u("uChroma"), CHROMA);
-    gl.uniform1f(r.u("uEdge"), EDGE);
-    gl.uniform1f(r.u("uSpec"), SPECULAR);
-    const a = (LIGHT_ANGLE * Math.PI) / 180;
-    gl.uniform2f(r.u("uLight"), Math.cos(a), Math.sin(a));
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(0, 0, w, h);
-    gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.disable(gl.SCISSOR_TEST);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -952,12 +1052,24 @@ export function initGlass(
 
   const blurOf = new Map<HTMLElement, number>();
   const radiusOf = new Map<HTMLElement, number>();
+  let blursDirty = true;
+  let cachedBlurs: number[] = [];
   const measure = (card: HTMLElement) => {
     const style = getComputedStyle(card);
     const rawBlur = Math.round(parseFloat(style.getPropertyValue("--lg-blur")) || 0);
-    blurOf.set(card, Math.min(Math.max(rawBlur, 0), MAX_BLUR_PX));
+    const nextBlur = Math.min(Math.max(rawBlur, 0), MAX_BLUR_PX);
+    if (blurOf.get(card) !== nextBlur) {
+      blurOf.set(card, nextBlur);
+      blursDirty = true;
+    }
     radiusOf.set(card, parseFloat(style.borderTopLeftRadius) || 0);
   };
+
+  let lastScrimBg = "";
+  let lastScrimOp = "";
+  let cachedScrim: RGBA = [0, 0, 0, 0];
+  let lastPageBg = "";
+  let cachedPage: RGBA = [0, 0, 0, 0];
 
   const readScene = (): Scene | null => {
     // The image's layout box and the drift's current transform (about the image centre)
@@ -989,18 +1101,34 @@ export function initGlass(
     const ky = 1 / (nh * s);
     const u: [number, number, number] = [ia * kx, ic * kx, (cx - ia * (cx + e) - ic * (cy + f) - ox) * kx];
     const v: [number, number, number] = [ib * ky, id * ky, (cy - ib * (cx + e) - id * (cy + f) - oy) * ky];
-    const scrimRaw = parseColor(scrimStyle.backgroundColor);
-    const scrim = saturate([scrimRaw[0], scrimRaw[1], scrimRaw[2], scrimRaw[3] * Number(scrimStyle.opacity)]);
-    const page = saturate(parseColor(bgBefore.backgroundColor));
+    const scrimBg = scrimStyle.backgroundColor;
+    const scrimOp = scrimStyle.opacity;
+    if (scrimBg !== lastScrimBg || scrimOp !== lastScrimOp) {
+      lastScrimBg = scrimBg;
+      lastScrimOp = scrimOp;
+      const scrimRaw = parseColor(scrimBg);
+      cachedScrim = saturate([scrimRaw[0], scrimRaw[1], scrimRaw[2], scrimRaw[3] * Number(scrimOp)]);
+    }
+    const pageBg = bgBefore.backgroundColor;
+    if (pageBg !== lastPageBg) {
+      lastPageBg = pageBg;
+      cachedPage = saturate(parseColor(pageBg));
+    }
     const imgAlpha = Number(imgStyle.opacity);
     const imgLoaded = img.classList.contains("is-loaded");
-    const src = prepare([...new Set([...targets].map((t) => blurOf.get(t) ?? 0))]);
+    if (blursDirty) {
+      blursDirty = false;
+      const seen = new Set<number>();
+      for (const t of targets) seen.add(blurOf.get(t) ?? 0);
+      cachedBlurs = [...seen];
+    }
+    const src = prepare(cachedBlurs);
     return {
-      key: `${u.join()}|${v.join()}|${scrim.join()}|${page.join()}|${imgAlpha}|${imgLoaded}|${src?.key}|${box.left},${box.top},${box.width},${box.height}`,
+      key: `${u[0]},${u[1]},${u[2]}|${v[0]},${v[1]},${v[2]}|${scrimBg},${scrimOp}|${pageBg}|${imgAlpha}|${imgLoaded}|${src?.key}|${box.left},${box.top},${box.width},${box.height}`,
       u,
       v,
-      page,
-      scrim,
+      page: cachedPage,
+      scrim: cachedScrim,
       imgAlpha,
       imgLoaded,
       bg: { left: box.left, top: box.top, width: box.width, height: box.height },
@@ -1033,16 +1161,28 @@ export function initGlass(
       for (const pane of panes.values()) pane.lose();
       return false;
     }
+    // Phase 1: batch all layout reads across every card before writing any styles
+    const vh = window.innerHeight;
+    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+    const batch: [HTMLElement, Pane, ReturnType<Pane["readMetrics"]>][] = [];
+    for (const [card, pane] of panes) {
+      batch.push([card, pane, pane.readMetrics()]);
+    }
+    // Phase 2: upload shared per-frame uniforms once, then draw all cards
+    renderer.beginFrame(scene);
     let drew = false;
     const onTainted = () => {
       if (scene.source) taintedKey = scene.source.key;
       revokeSource();
       for (const pane of panes.values()) pane.lose();
     };
-    for (const [card, pane] of panes) {
+    for (const [card, pane, m] of batch) {
       // While faded out there is nothing to draw (except cards WebGL still draws whole)
-      if (!scrolling || pane.opaque) drew = pane.draw(renderer, scene, blurOf.get(card) ?? 0, radiusOf.get(card) ?? 0, onTainted) || drew;
-      else pane.follow(scene);
+      if (!scrolling || pane.opaque) {
+        drew = pane.draw(renderer, scene, m, vh, dpr, blurOf.get(card) ?? 0, radiusOf.get(card) ?? 0, onTainted) || drew;
+      } else {
+        pane.follow(scene, m);
+      }
     }
     return drew;
   };
@@ -1151,7 +1291,7 @@ export function initGlass(
   const detach = (card: HTMLElement) => {
     panes.get(card)?.destroy();
     panes.delete(card);
-    blurOf.delete(card);
+    if (blurOf.delete(card)) blursDirty = true;
     radiusOf.delete(card);
     observer.unobserve(card);
   };
@@ -1169,6 +1309,7 @@ export function initGlass(
       panes.clear();
       blurOf.clear();
       radiusOf.clear();
+      blursDirty = true;
       renderer?.destroy();
       renderer = null;
       cancelAnimationFrame(raf);
@@ -1183,6 +1324,7 @@ export function initGlass(
     add(card) {
       if (destroyed) return;
       targets.add(card);
+      blursDirty = true;
       if (wanted.matches && renderer?.gl) {
         attach(card);
         wake();
@@ -1194,6 +1336,8 @@ export function initGlass(
     },
     invalidate() {
       if (destroyed) return;
+      blursDirty = true;
+      for (const card of panes.keys()) measure(card);
       for (const pane of panes.values()) pane.invalidate();
       wake();
     },
@@ -1224,6 +1368,7 @@ export function initGlass(
       revokeSource();
       renderer?.destroy();
       renderer = null;
+      releaseBaker();
     },
   };
 }

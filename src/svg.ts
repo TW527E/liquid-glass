@@ -258,8 +258,65 @@ export function initSvg(
   const flush = () => {
     raf = 0;
     if (destroyed) return;
-    for (const card of pending) update(card);
+    // Phase 1: pre-read viewport & card layout rects so mirror alignment does not interleave reads/writes
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const items: [HTMLElement, number, number, number, number, DOMRect][] = [];
+    for (const card of pending) {
+      if (!targets.has(card)) continue;
+      const w = Math.round(card.offsetWidth);
+      const h = Math.round(card.offsetHeight);
+      const style = getComputedStyle(card);
+      const radius = parseFloat(style.borderTopLeftRadius) || 0;
+      const rawBlur = parseFloat(style.getPropertyValue("--lg-blur")) || 0;
+      items.push([card, w, h, radius, Math.min(Math.max(rawBlur, 0), MAX_BLUR_PX), card.getBoundingClientRect()]);
+    }
     pending = new Set();
+    // Phase 2: apply SVG filter & mirror attribute writes
+    for (const [card, w, h, radius, blur, rect] of items) {
+      if (w < 80 || h < 80 || w > MAX_SVG_DIM || h > MAX_SVG_DIM || w * h > MAX_SVG_AREA) {
+        teardownCard(card);
+        continue;
+      }
+      if (!active.has(card) && active.size >= MAX_CARDS) continue;
+      active.add(card);
+      let entry = entries.get(card);
+      const fresh = !entry;
+      if (!entry) {
+        entry = { key: "" };
+        if (mode === "mirror") entry.mirror = createMirror(card);
+        entries.set(card, entry);
+      }
+      const key = `${w}x${h}r${radius}b${blur}`;
+      if (entry.key !== key) {
+        entry.key = key;
+        const inset = mode === "mirror" ? MIRROR_MARGIN : 0;
+        const filter = buildFilter(maps, w, h, inset, radius, mode === "mirror" ? "px" : "box", blur);
+        ensureDefs().append(filter);
+        if (entry.mirror) {
+          entry.mirror.svg.setAttribute("width", String(w + inset * 2));
+          entry.mirror.svg.setAttribute("height", String(h + inset * 2));
+          entry.mirror.layer.setAttribute("filter", `url(#${filter.id})`);
+        } else {
+          card.style.setProperty("--lg-refract", `url(#${filter.id})`);
+        }
+        entry.filter?.remove();
+        entry.filter = filter;
+      }
+      if (entry.mirror) {
+        for (const node of [entry.mirror.page, entry.mirror.scrim]) {
+          node.setAttribute("width", String(vw));
+          node.setAttribute("height", String(vh));
+        }
+        entry.mirror.img.setAttribute("x", String(vw * -0.04));
+        entry.mirror.img.setAttribute("y", String(vh * -0.04));
+        entry.mirror.img.setAttribute("width", String(vw * 1.08));
+        entry.mirror.img.setAttribute("height", String(vh * 1.08));
+        entry.mirror.view.setAttribute("transform", `translate(${MIRROR_MARGIN - rect.left} ${MIRROR_MARGIN - rect.top})`);
+      }
+      card.dataset.refractReady = "";
+      if (fresh && entry.mirror) syncImage(bg.img, entry.mirror);
+    }
   };
   const schedule = (cards: Iterable<HTMLElement>) => {
     if (destroyed || !wanted.matches) return;
