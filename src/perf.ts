@@ -3,10 +3,12 @@
 // Everything starts on. If frames keep dropping while the page scrolls or the mouse moves,
 // step down one tier, at most twice:
 // 1. Fade the WebGL rim out while scrolling (<html class="lg-fade-rim">, as on phones).
-//    Only the WebGL path has this tier; the others go straight to the next.
+//    Only where WebGL is the main path (no compositor glass); the compositor path, which runs
+//    no script while scrolling, goes straight to the next.
 // 2. Lite mode (<html class="lg-lite">): no refraction, plain frosted glass.
 // Each tier is remembered for a few hours so the page does not flip between them.
-// A manual choice (setLite) wins and switches the automatic check off.
+// Turning lite on by hand wins and switches the automatic check off; turning it off again goes
+// back to full refraction with the automatic check on.
 
 import { CLS, EVT, root } from "./env";
 
@@ -77,7 +79,8 @@ export function perfChoice(): "lite" | "full" | null {
 }
 
 function slowDown() {
-  if (root.classList.contains(CLS.gl) && !root.classList.contains(CLS.fadeRim)) {
+  const rimTier = root.classList.contains(CLS.gl) && !root.classList.contains(CLS.composite);
+  if (rimTier && !root.classList.contains(CLS.fadeRim)) {
     root.classList.add(CLS.fadeRim);
     write(keys.fade, String(Date.now()));
     return;
@@ -87,12 +90,16 @@ function slowDown() {
   document.dispatchEvent(new CustomEvent(EVT.lite));
 }
 
-/** Switch lite mode by hand, and remember it. */
+/**
+ * Switch lite mode by hand. On is remembered and stops the automatic check; off returns to the
+ * best tier with the automatic check measuring again, so a device that really cannot keep up
+ * still steps down.
+ */
 export function setLite(on: boolean) {
-  write(keys.choice, on ? "lite" : "full");
+  write(keys.choice, on ? "lite" : null);
   write(keys.lite, null);
   write(keys.fade, null);
-  // Choosing full means the best tier.
+  // Off means the best tier.
   root.classList.remove(CLS.fadeRim);
   if (on === isLite()) return;
   root.classList.toggle(CLS.lite, on);
@@ -105,10 +112,12 @@ export function initPerf(options: PerfOptions = {}): { destroy(): void } {
   keys = { lite: `${prefix}-lite`, fade: `${prefix}-fade`, choice: `${prefix}-mode` };
   if (options.rememberHours !== undefined) rememberMs = options.rememberHours * 3_600_000;
 
+  // "full" was stored by earlier versions for lite turned off by hand: that now means automatic.
+  if (read(keys.choice) === "full") write(keys.choice, null);
   const chosen = perfChoice();
   if (chosen === "lite" || (!chosen && remembered(keys.lite))) root.classList.add(CLS.lite);
   else if (!chosen && remembered(keys.fade)) root.classList.add(CLS.fadeRim);
-  if (chosen || isLite()) return { destroy() {} };
+  // Listeners stay on while lite: turning lite off by hand starts measuring again.
 
   // The fastest frame seen is roughly the display interval; capped at 60Hz so a device that is
   // slow from the start can still be caught.
@@ -154,7 +163,7 @@ export function initPerf(options: PerfOptions = {}): { destroy(): void } {
     }
   };
   const wake = () => {
-    if (destroyed || isLite() || perfChoice()) return;
+    if (destroyed || isLite() || perfChoice() === "lite") return;
     active = performance.now();
     if (!raf) raf = requestAnimationFrame(frame);
   };
