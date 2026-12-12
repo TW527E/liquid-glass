@@ -56,6 +56,7 @@ preload("/bg.webp").then((src) => showBackground(bgImg, src));
 | `engine` | `"auto" \| "composite" \| "gl" \| "svg"` | `"auto"` | Force a specific engine (mainly for testing). Per-card override: `data-lg-engine="gl"`. |
 | `perf` | `PerfOptions \| false` | `{}` | Automatic frame-drop step-down configuration, or `false` to disable monitoring. |
 | `cursor` | `boolean \| CursorOptions` | `false` | Enable the iPadOS-inspired magnetic pointer (`true` for overlay mode, or pass `CursorOptions` such as `{ hideNative: true }`). |
+| `liteToggle` | `string \| null` | `"[data-lg-lite-toggle]"` | Buttons that switch lite mode. The library handles the click and keeps `aria-pressed` (plus `title` / `aria-label` from `data-lg-title-on` / `data-lg-title-off`) in step, automatic step-downs included. `null` for none. |
 
 Returns a `LiquidGlass` instance:
 
@@ -65,7 +66,7 @@ Returns a `LiquidGlass` instance:
 - `remove(el: HTMLElement)`: detach and release resources for a card.
 - `refresh()`: invalidate cached geometry/styles and redraw.
 - `destroy()`: tear down all listeners, observers, timers, canvases, SVG filters, magnetic pointer, and blob URLs. Call this before remounting on SPA/AJAX navigation.
-- `setLite(on: boolean)` / `isLite()`: manually switch between full refraction and plain CSS frosted glass (persisted in `localStorage`).
+- `setLite(on: boolean)` / `isLite()`: manually switch between full refraction and plain CSS frosted glass. Turning lite on is remembered in `localStorage` and stops automatic monitoring; turning it off returns to full refraction with automatic monitoring on again.
 
 ### iPadOS Magnetic Pointer (`initCursor` / `options.cursor`)
 
@@ -136,8 +137,11 @@ While the user scrolls or moves the mouse, frames are measured in 40-frame windo
 
 - Single long stalls (> 250 ms, e.g. tab switch or long task) discard the window instead of penalizing the device.
 - Steady paced cadences (e.g. 30 Hz displays or Safari Low Power Mode, where ≥ 80% of frames sit within ±20% of the median) never trigger a step-down.
-- Two consecutive irregular slow windows step down one tier: `full` → `fade-rim` (WebGL only) → `lite` (CSS frosted glass).
-- A manual `setLite(true | false)` overrides automatic monitoring (`perfChoice()` returns `"lite" | "full" | null`).
+- Two consecutive irregular slow windows step down one tier:
+  - Compositor glass: `full` → `lite` (CSS frosted glass). The compositor runs no script while scrolling, so it never falls back to WebGL.
+  - WebGL as the main path (no compositor support, e.g. Safari): `full` → `fade-rim` → `lite`.
+- `setLite(true)` turns monitoring off; `setLite(false)` turns it back on (`perfChoice()` returns `"lite"` or `null`).
+- The WebGL engine is created only when a card needs it, so a page drawn wholly by the compositor has no WebGL context and no `lg-liquid--gl` class.
 
 ## CSS customization
 

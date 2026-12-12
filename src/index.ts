@@ -54,6 +54,12 @@ export interface LiquidGlassOptions {
   perf?: PerfOptions | false;
   /** iPadOS-inspired magnetic pointer: true for overlay mode, CursorOptions for full config (e.g. hideNative). */
   cursor?: boolean | CursorOptions;
+  /**
+   * Buttons that switch lite mode, kept in step with it (aria-pressed, and the title and
+   * aria-label from `data-lg-title-on` / `data-lg-title-off` when given), including when the
+   * automatic check switches. Default: `[data-lg-lite-toggle]`; null for none.
+   */
+  liteToggle?: string | null;
 }
 
 export interface LiquidGlass {
@@ -187,6 +193,17 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     const glTargets = new Set<HTMLElement>();
     const compTargets = new Set<HTMLElement>();
     const fitsComposite = (el: HTMLElement) => el.dataset.lgEngine !== "gl" && compositeFits(el);
+    // WebGL starts only when some card needs it: on its own where the compositor path is missing,
+    // or for the cards that path cannot take (sticky, nested scroller, very tall). A page drawn
+    // wholly by the compositor never creates a WebGL context, and is never marked as WebGL, so
+    // the automatic step-down goes straight from refraction to frosted glass.
+    const startGl = (): Engine => {
+      glEngine = initGlass(bg, glTargets, full, { fadeOnScroll: options.fadeOnScroll });
+      engines.push(glEngine);
+      if (!canComposite) mode = "gl";
+      addClasses(CLS.liquid, CLS.gl);
+      return glEngine;
+    };
     if (canComposite) {
       for (const el of targets) (fitsComposite(el) || !canGl ? compTargets : glTargets).add(el);
       compEngine = initComposite(bg, compTargets, full);
@@ -194,16 +211,18 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
       mode = "composite";
       addClasses(CLS.liquid, CLS.composite);
     }
-    if (canGl && (!canComposite || glTargets.size || want === "auto")) {
+    if (canGl && (!canComposite || glTargets.size)) {
       if (!canComposite) for (const el of targets) glTargets.add(el);
-      // The WebGL path is cheap enough for phones too
-      glEngine = initGlass(bg, glTargets, full, { fadeOnScroll: options.fadeOnScroll });
-      engines.push(glEngine);
-      if (!canComposite) mode = "gl";
-      addClasses(CLS.liquid, CLS.gl);
+      startGl();
     }
     if (compEngine || glEngine) {
-      route = (el) => (compEngine && (fitsComposite(el) || !glEngine) ? compEngine : glEngine);
+      route = (el) => {
+        if (compEngine && (fitsComposite(el) || !canGl)) return compEngine;
+        if (glEngine) return glEngine;
+        const gl = startGl();
+        gl.apply();
+        return gl;
+      };
     } else if (mapsUrl && !software && want !== "gl") {
       mode = isChromium() ? "backdrop" : "mirror";
       // Narrow screens (phones) skip it: battery, and easier reading.
@@ -218,6 +237,27 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
       addClasses(CLS.liquid, mode === "backdrop" ? CLS.backdrop : CLS.mirror);
     }
   }
+
+  // Lite toggle buttons: the library switches lite mode and keeps them in step with it, the
+  // automatic step-down included.
+  const liteSel = options.liteToggle === undefined ? "[data-lg-lite-toggle]" : options.liteToggle;
+  const liteButtons = liteSel === null ? [] : queryAll(liteSel, "liteToggle");
+  const syncLiteButtons = () => {
+    const on = isLite();
+    for (const btn of liteButtons) {
+      btn.setAttribute("aria-pressed", String(on));
+      const title = on ? btn.dataset.lgTitleOn : btn.dataset.lgTitleOff;
+      if (title) {
+        btn.title = title;
+        btn.setAttribute("aria-label", title);
+      }
+    }
+  };
+  const onLiteClick = () => setLite(!isLite());
+  for (const btn of liteButtons) btn.addEventListener("click", onLiteClick);
+  document.addEventListener(EVT.lite, syncLiteButtons);
+  document.addEventListener(EVT.full, syncLiteButtons);
+  syncLiteButtons();
 
   let destroyed = false;
   let liteTimer = 0;
@@ -259,6 +299,9 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      for (const btn of liteButtons) btn.removeEventListener("click", onLiteClick);
+      document.removeEventListener(EVT.lite, syncLiteButtons);
+      document.removeEventListener(EVT.full, syncLiteButtons);
       clearTimeout(liteTimer);
       liteTimer = 0;
       if (engines.length) {
