@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <link rel="icon" href="data:," />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Liquid Glass — cursor shadow + modal</title>
+  <link rel="stylesheet" href="../dist/liquid-glass.css" />
+  <link rel="stylesheet" href="../dist/components.css" />
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; font: 16px/1.5 system-ui, sans-serif; padding: 24px; }
+    .page { max-width: 720px; margin: 0 auto; display: grid; gap: 16px; }
+    #host { padding: 16px; border: 1px dashed var(--lg-text-muted, #888); border-radius: 12px; }
+    dialog { border: 1px solid #ccc; border-radius: 16px; padding: 24px; max-width: 420px; }
+    dialog::backdrop { background: rgb(0 0 0 / 0.35); }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <h1>Cursor: closed shadow + modal dialog</h1>
+    <p id="hint">Hover the shadow panel first, then call <code>openModal()</code> while the ring is visible.</p>
+    <div id="host" data-testid="shadow-host">Shadow host (closed)</div>
+    <dialog id="modal" aria-labelledby="modal-title">
+      <h2 id="modal-title">Modal top layer</h2>
+      <p>The magnetic cursor should stay visible above this dialog.</p>
+      <div class="row">
+        <button type="button" class="lg-btn lg-glass" data-lg-cursor="highlight" data-testid="modal-btn">Highlight</button>
+        <button type="button" class="lg-btn lg-glass" data-lg-cursor="lift">Lift</button>
+      </div>
+      <form method="dialog" style="margin-top:16px"><button type="submit">Close</button></form>
+    </dialog>
+  </main>
+  <script type="module">
+    import { initCursor, injectStyles } from "../dist/liquid-glass.js";
+
+    const host = document.getElementById("host");
+    const shadow = host.attachShadow({ mode: "closed" });
+    injectStyles(shadow);
+    shadow.innerHTML = `
+      <style>p { margin: 0 0 12px; } .row { display: flex; flex-wrap: wrap; gap: 10px; }</style>
+      <p>Controls inside a <strong>closed</strong> shadow root.</p>
+      <div class="row">
+        <button type="button" class="lg-btn lg-glass" data-lg-cursor="highlight" data-testid="shadow-btn">Shadow button</button>
+        <a href="#" class="lg-pill lg-glass" data-lg-cursor="lift" onclick="return false">Shadow link</a>
+      </div>
+    `;
+
+    const modal = document.getElementById("modal");
+    const cursor = initCursor({ hideNative: true, roots: [shadow] });
+
+    window.__lgCursorDemo = {
+      cursor,
+      shadow,
+      modal,
+      openModal: () => modal.showModal(),
+    };
+  </script>
+</body>
+</html>

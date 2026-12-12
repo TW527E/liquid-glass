@@ -13,6 +13,9 @@ import { CLS, EVT, root } from "./env";
 
 export type CursorEffect = "highlight" | "lift" | "hover" | "beam" | "off" | "native";
 
+/** Element to snap to, `null` to ignore, or a rect-only target (e.g. slider rail). */
+export type CursorResolveResult = Element | null | { getBoundingClientRect(): DOMRectReadOnly };
+
 export interface CursorOptions {
   /** Hide the OS cursor and render a full iPadOS-style pointer (default false). */
   hideNative?: boolean;
@@ -36,9 +39,25 @@ export interface CursorOptions {
   maxShift?: number;
   /** Auto-fade idle dot after N ms without movement; 0 disables (default 3000 when hideNative, else 0). */
   idleHideMs?: number;
+  /**
+   * Extra documents or closed shadow roots to hit-test (pointer events on closed shadows only
+   * expose the host). Defaults to the main document only.
+   */
+  roots?: (Document | ShadowRoot)[];
+  /** Map the hit element to a snap target, rect-only geometry, or `null` to skip. */
+  resolve?: (hit: Element) => CursorResolveResult;
+  /** Sets `data-lg-variant` on the ring (e.g. `nav`, `slider`). */
+  variant?: (target: Element) => string | undefined;
+  /** Ring palette under the pointer; default infers light/dark from `color` on `el`. */
+  tone?: (el: Element) => "light" | "dark" | undefined;
 }
 
 export interface CursorHandle {
+  /** Whether the host has left the cursor enabled (media queries may still disable it). */
+  readonly enabled: boolean;
+  setEnabled(on: boolean): void;
+  addRoot(root: Document | ShadowRoot): void;
+  removeRoot(root: Document | ShadowRoot): void;
   /** Toggle hiding the native OS cursor at runtime. */
   setHideNative(hide: boolean): void;
   /** Re-sample cached target radii and pointer hit-test. */
@@ -82,14 +101,25 @@ const TRACK_TRANSITION = "translate 0.14s cubic-bezier(0.2, 0.8, 0.2, 1), scale 
 const RETURN_TRANSITION = "translate 0.42s cubic-bezier(0.22, 1.24, 0.36, 1), scale 0.42s cubic-bezier(0.22, 1.24, 0.36, 1)";
 const RETURN_CLEANUP_MS = 460;
 
-function validateSelector(sel: string, name: string): string {
+function validateSelector(sel: string, name: string, scope: ParentNode = document): string {
   if (typeof sel !== "string" || !sel.trim()) throw new TypeError(`Invalid cursor ${name} selector`);
   try {
-    document.querySelector(sel);
+    scope.querySelector(sel);
   } catch {
     throw new TypeError(`Invalid cursor ${name} selector: ${sel}`);
   }
   return sel;
+}
+
+function validateRoots(roots: (Document | ShadowRoot)[] | undefined): (Document | ShadowRoot)[] {
+  if (roots === undefined) return [];
+  if (!Array.isArray(roots)) throw new TypeError("Invalid cursor roots option");
+  for (const root of roots) {
+    if (root !== document && !(root instanceof ShadowRoot)) {
+      throw new TypeError("Invalid cursor roots entry");
+    }
+  }
+  return roots;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -110,12 +140,32 @@ function isFixedPosition(el: HTMLElement): boolean {
   return false;
 }
 
+function inferTone(el: Element): "light" | "dark" | undefined {
+  const rgb = getComputedStyle(el).color.match(/[\d.]+/g)?.slice(0, 3).map(Number);
+  if (!rgb || rgb.length < 3) return undefined;
+  return rgb[0]! * 0.2126 + rgb[1]! * 0.7152 + rgb[2]! * 0.0722 > 140 ? "dark" : "light";
+}
+
+function isCursorGeometry(value: CursorResolveResult): value is { getBoundingClientRect(): DOMRectReadOnly } {
+  return value !== null && !(value instanceof Element) && typeof value.getBoundingClientRect === "function";
+}
+
 let activeCursor: CursorHandle | null = null;
 
 export function initCursor(options: CursorOptions = {}): CursorHandle {
   // Validate options upfront before creating DOM, touching any existing instance, or registering listeners
   const selector = validateSelector(options.selector ?? DEFAULT_SELECTOR, "selector");
   const ignore = options.ignore === "" ? "" : validateSelector(options.ignore ?? DEFAULT_IGNORE, "ignore");
+  const resolveFn = options.resolve;
+  const variantFn = options.variant;
+  const toneFn = options.tone;
+  const extraRoots = [...validateRoots(options.roots)];
+  const extraRootSet = new Set<Document | ShadowRoot>(extraRoots);
+  for (const root of extraRoots) {
+    const scope = root instanceof ShadowRoot ? root : root;
+    validateSelector(options.selector ?? DEFAULT_SELECTOR, "selector", scope);
+    if (ignore) validateSelector(ignore, "ignore", scope);
+  }
   const defaultEffect = options.defaultEffect ?? "auto";
   if (!DEFAULT_EFFECTS.has(defaultEffect)) {
     throw new TypeError(`Invalid cursor defaultEffect: ${String(defaultEffect)}`);
@@ -136,11 +186,69 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
 
   const fine = window.matchMedia("(hover: hover) and (pointer: fine)");
   const reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const forcedColors = window.matchMedia("(forced-colors: active)");
+  let userEnabled = true;
 
   const ring = document.createElement("div");
   ring.className = "lg-cursor";
   ring.setAttribute("aria-hidden", "true");
   ring.classList.toggle("lg-cursor--native-hidden", hideNative);
+  const topLayer = typeof ring.showPopover === "function";
+  if (topLayer) ring.setAttribute("popover", "manual");
+
+  let overlayTop: Element | null = null;
+  let snapRectOverride: DOMRectReadOnly | null = null;
+
+  const activeModalDialog = (hit: Element | null): HTMLDialogElement | null =>
+    hit?.closest("dialog[open]") ?? document.querySelector("dialog[open]");
+
+  const currentTopLayer = (hit: Element | null): Element | null =>
+    hit?.closest("[popover]:popover-open") ?? document.querySelector("[popover]:popover-open");
+
+  const raiseTopLayer = (hit: Element | null) => {
+    if (!topLayer) return;
+    if (!ring.isConnected) document.body.append(ring);
+    const layer = currentTopLayer(hit);
+    const reopen =
+      !ring.matches(":popover-open") || overlayTop !== layer || (layer !== null && (visible || idleHidden));
+    if (reopen) {
+      if (ring.matches(":popover-open")) ring.hidePopover();
+      ring.showPopover();
+    }
+    overlayTop = layer;
+  };
+
+  let topLayerRaf = 0;
+  const scheduleRaiseTopLayer = (hit: Element | null) => {
+    cancelAnimationFrame(topLayerRaf);
+    topLayerRaf = requestAnimationFrame(() => {
+      topLayerRaf = 0;
+      if (!visible && !idleHidden) return;
+      raiseTopLayer(hit);
+      repick();
+    });
+  };
+
+  const ensureRingMounted = () => {
+    mountRing(null);
+  };
+
+  const mountRing = (hit: Element | null) => {
+    const dialog = activeModalDialog(hit);
+    if (dialog) {
+      if (topLayer && ring.matches(":popover-open")) ring.hidePopover();
+      if (ring.parentElement !== dialog) dialog.append(ring);
+      overlayTop = dialog;
+      return;
+    }
+    if (topLayer) {
+      if (ring.parentElement !== document.body) document.body.append(ring);
+      raiseTopLayer(hit);
+      return;
+    }
+    const dest = document.body;
+    if (ring.parentElement !== dest) dest.append(ring);
+  };
 
   let destroyed = false;
   let visible = false;
@@ -173,19 +281,17 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
   let drawn = false;
   const radii = new WeakMap<HTMLElement, number>();
 
-  const enabled = () => !destroyed && fine.matches && !reduce.matches;
+  const enabled = () => !destroyed && userEnabled && fine.matches && !reduce.matches && !forcedColors.matches;
 
   const syncNativeHide = () => {
-    const hasLiveRing = ring.isConnected && (visible || idleHidden);
+    const hasLiveRing = (ring.isConnected || (topLayer && ring.matches(":popover-open"))) && (visible || idleHidden);
     const shouldHide = enabled() && hideNative && hasLiveRing && !overNative;
     root.classList.toggle(CLS.cursorHidden, shouldHide);
   };
 
   const showRing = () => {
     if (!enabled() || overNative) return;
-    if (!ring.isConnected) {
-      document.body.append(ring);
-    }
+    ensureRingMounted();
     idleHidden = false;
     if (!visible) {
       visible = true;
@@ -196,8 +302,9 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
 
   const hideRing = (keepNativeHidden = false) => {
     visible = false;
-    idleHidden = keepNativeHidden && ring.isConnected;
+    idleHidden = keepNativeHidden && (ring.isConnected || (topLayer && ring.matches(":popover-open")));
     ring.classList.remove("is-visible");
+    if (!keepNativeHidden && topLayer && ring.matches(":popover-open")) ring.hidePopover();
     syncNativeHide();
   };
 
@@ -255,9 +362,11 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     target = null;
     targetRect = null;
     targetRectDirty = false;
+    snapRectOverride = null;
     activeEffect = null;
     canMagnetizeTarget = false;
     ring.classList.remove("is-snapped", "is-wide", "is-lift");
+    delete ring.dataset.lgVariant;
   };
 
   let lastMagX = NaN;
@@ -287,7 +396,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     if (!target) return { x: px, y: py, w: dot, h: dot, r: dot / 2, s };
     if (!targetRect || targetRectDirty) {
       // Subtract our own magnetic shift so cached base rect never drifts with target.style.translate
-      const r = target.getBoundingClientRect();
+      const r = snapRectOverride ?? target.getBoundingClientRect();
       const ox = Number.isFinite(lastMagX) ? lastMagX : 0;
       const oy = Number.isFinite(lastMagY) ? lastMagY : 0;
       targetRect = { left: r.left - ox, top: r.top - oy, width: r.width, height: r.height };
@@ -364,12 +473,74 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     if (!destroyed && enabled() && !raf) raf = requestAnimationFrame(tick);
   };
 
-  const textLine = (x: number, y: number) => {
+  const pierceOpenShadow = (el: Element | null, x: number, y: number): Element | null => {
+    let cur = el;
+    while (cur) {
+      const open = cur.shadowRoot;
+      if (open) {
+        const inner = open.elementFromPoint(x, y);
+        if (inner && inner !== cur) {
+          cur = inner;
+          continue;
+        }
+      }
+      break;
+    }
+    return cur;
+  };
+
+  const hitAtPoint = (x: number, y: number): Element | null => {
+    for (const raw of document.elementsFromPoint(x, y)) {
+      if (!(raw instanceof Element)) continue;
+      let el = raw;
+      for (const root of extraRoots) {
+        if (root instanceof ShadowRoot && root.host === el) {
+          const inner = root.elementFromPoint(x, y);
+          if (inner) el = inner;
+        }
+      }
+      const pierced = pierceOpenShadow(el, x, y);
+      if (pierced) return pierced;
+    }
+    for (const root of extraRoots) {
+      if (!(root instanceof ShadowRoot)) continue;
+      const host = root.host;
+      const rect = host.getBoundingClientRect();
+      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) continue;
+      const inner = root.elementFromPoint(x, y);
+      if (inner) {
+        const pierced = pierceOpenShadow(inner, x, y);
+        if (pierced) return pierced;
+      }
+    }
+    for (const root of extraRoots) {
+      if (root === document || !(root instanceof Document)) continue;
+      const el = root.elementFromPoint(x, y);
+      if (el instanceof Element) {
+        const pierced = pierceOpenShadow(el, x, y);
+        if (pierced) return pierced;
+      }
+    }
+    return document.elementFromPoint(x, y);
+  };
+
+  const textLine = (x: number, y: number, hint: Element | null) => {
+    const hintRoot = hint?.getRootNode();
+    const shadowRoots =
+      hintRoot instanceof ShadowRoot
+        ? [hintRoot, ...extraRoots.filter((r): r is ShadowRoot => r instanceof ShadowRoot && r !== hintRoot)]
+        : extraRoots.filter((r): r is ShadowRoot => r instanceof ShadowRoot);
     const doc = document as Document & {
-      caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node } | null;
+      caretPositionFromPoint?: (
+        x: number,
+        y: number,
+        opts?: { shadowRoots?: ShadowRoot[] },
+      ) => { offsetNode: Node } | null;
       caretRangeFromPoint?: (x: number, y: number) => Range | null;
     };
-    const node = doc.caretPositionFromPoint?.(x, y)?.offsetNode ?? doc.caretRangeFromPoint?.(x, y)?.startContainer;
+    const node =
+      doc.caretPositionFromPoint?.(x, y, shadowRoots.length ? { shadowRoots } : undefined)?.offsetNode ??
+      doc.caretRangeFromPoint?.(x, y)?.startContainer;
     if (!(node instanceof Text) || !node.data.trim()) return null;
     const range = document.createRange();
     range.selectNodeContents(node);
@@ -396,7 +567,19 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     return raw && VALID_ATTR_EFFECTS.has(raw) ? raw : null;
   };
 
+  const applyRingTone = (el: Element | null) => {
+    if (!el) {
+      delete ring.dataset.theme;
+      return;
+    }
+    const tone = toneFn?.(el) ?? inferTone(el);
+    if (tone) ring.dataset.theme = tone;
+    else delete ring.dataset.theme;
+  };
+
   const pick = (el: Element | null) => {
+    mountRing(el);
+    applyRingTone(el);
     const nativeHit = el?.closest(NATIVE_CONTROLS);
     if (nativeHit) {
       if (!overNative) {
@@ -423,7 +606,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       else if (explicit === "beam") {
         hovered = null;
         releaseTarget();
-        beam = fieldLine(el) ?? textLine(px, py) ?? { y: py, h: (parseFloat(getComputedStyle(hit).fontSize) || 16) * 1.25 };
+        beam = fieldLine(el) ?? textLine(px, py, el) ?? { y: py, h: (parseFloat(getComputedStyle(hit).fontSize) || 16) * 1.25 };
         ring.classList.toggle("is-text", true);
         return;
       } else if (!explicit && isMultilineInline(hit)) {
@@ -432,7 +615,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       }
     }
 
-    beam = hit || !textBeam ? null : (fieldLine(el) ?? textLine(px, py));
+    beam = hit || !textBeam ? null : (fieldLine(el) ?? textLine(px, py, el));
     ring.classList.toggle("is-text", !!beam);
     if (hit === hovered) return;
     hovered = hit;
@@ -442,7 +625,25 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       return;
     }
 
-    const rect = hit.getBoundingClientRect();
+    let snapEl: HTMLElement = hit;
+    snapRectOverride = null;
+    if (resolveFn && el) {
+      const resolved = resolveFn(el);
+      if (resolved === null) {
+        hovered = null;
+        releaseTarget();
+        resetIdleTimer();
+        return;
+      }
+      if (isCursorGeometry(resolved)) {
+        snapRectOverride = resolved.getBoundingClientRect();
+      } else {
+        const snap = resolved as Element;
+        snapEl = snap instanceof HTMLElement ? snap : (snap as HTMLElement);
+      }
+    }
+
+    const rect = snapRectOverride ?? snapEl.getBoundingClientRect();
     const explicit = readExplicitEffect(hit);
     let effect: "highlight" | "lift" | "hover";
     if (explicit === "highlight" || explicit === "lift" || explicit === "hover") {
@@ -453,7 +654,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       effect = rect.height > wideHeight ? "hover" : "highlight";
     }
 
-    target = hit;
+    target = snapEl;
     targetRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
     targetRectDirty = false;
     lastMagX = NaN;
@@ -461,7 +662,11 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     lastMagScale = "";
     activeEffect = effect;
 
-    const customPad = hit.dataset.lgCursorPad !== undefined ? Number(hit.dataset.lgCursorPad) : NaN;
+    const variant = variantFn?.(snapEl) ?? snapEl.dataset.lgCursorVariant;
+    if (variant) ring.dataset.lgVariant = variant;
+    else delete ring.dataset.lgVariant;
+
+    const customPad = snapEl.dataset.lgCursorPad !== undefined ? Number(snapEl.dataset.lgCursorPad) : NaN;
     targetPad = Number.isFinite(customPad)
       ? clamp(customPad, 0, 24)
       : effect === "highlight"
@@ -470,42 +675,43 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
           ? 0
           : PAD_WIDE;
 
-    const customRad = hit.dataset.lgCursorRadius !== undefined ? Number(hit.dataset.lgCursorRadius) : NaN;
+    const customRad = snapEl.dataset.lgCursorRadius !== undefined ? Number(snapEl.dataset.lgCursorRadius) : NaN;
     if (Number.isFinite(customRad)) {
       targetRadius = clamp(customRad, 0, 999);
     } else {
-      let r = radii.get(hit);
+      let r = radii.get(snapEl);
       if (r === undefined) {
-        r = Math.max(parseFloat(getComputedStyle(hit).borderTopLeftRadius) || 0, 8);
-        radii.set(hit, r);
+        r = Math.max(parseFloat(getComputedStyle(snapEl).borderTopLeftRadius) || 0, 8);
+        radii.set(snapEl, r);
       }
       targetRadius = r;
     }
 
-    const allowMagAttr = hit.dataset.lgCursorMagnet !== "0" && hit.dataset.lgCursorMagnet !== "false";
+    const allowMagAttr = snapEl.dataset.lgCursorMagnet !== "0" && snapEl.dataset.lgCursorMagnet !== "false";
     canMagnetizeTarget =
       magnetize &&
       allowMagAttr &&
       (effect === "highlight" || effect === "lift") &&
-      !isFixedPosition(hit) &&
-      rect.width < window.innerWidth * 0.85;
+      !isFixedPosition(snapEl) &&
+      rect.width < window.innerWidth * 0.85 &&
+      !snapRectOverride;
 
     if (canMagnetizeTarget) {
       // If re-entering mid-return, preserve the element's original style instead of our temp transition
-      const prevReturn = returning.get(hit);
+      const prevReturn = returning.get(snapEl);
       if (prevReturn) {
         clearTimeout(prevReturn.timer);
-        returning.delete(hit);
+        returning.delete(snapEl);
         savedStyle = prevReturn.saved;
       } else {
         savedStyle = {
-          translate: hit.style.translate,
-          scale: hit.style.scale,
-          transition: hit.style.transition,
+          translate: snapEl.style.translate,
+          scale: snapEl.style.scale,
+          transition: snapEl.style.transition,
         };
       }
-      hit.style.transition = savedStyle.transition ? `${savedStyle.transition}, ${TRACK_TRANSITION}` : TRACK_TRANSITION;
-      if (effect === "lift") hit.setAttribute("data-lg-lifted", "");
+      snapEl.style.transition = savedStyle.transition ? `${savedStyle.transition}, ${TRACK_TRANSITION}` : TRACK_TRANSITION;
+      if (effect === "lift") snapEl.setAttribute("data-lg-lifted", "");
     }
 
     ring.classList.add("is-snapped");
@@ -531,8 +737,12 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       cur.x = px;
       cur.y = py;
     }
+    let pickTarget = hitAtPoint(px, py);
+    if (!pickTarget) {
+      pickTarget = e.composedPath().find((n): n is Element => n instanceof Element) ?? null;
+    }
     // Coalesce DOM hit-test / textLine to rAF on high-Hz mice, while moving free dot immediately
-    pendingPickTarget = e.target instanceof Element ? e.target : null;
+    pendingPickTarget = pickTarget;
     hasPendingPick = true;
     if (!overNative && !firstShow && following()) {
       cur.x = px;
@@ -550,7 +760,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       scrollPick = 0;
       if (!enabled() || !visible) return;
       targetRectDirty = true;
-      pick(document.elementFromPoint(px, py));
+      pick(hitAtPoint(px, py));
       kick();
     });
   };
@@ -601,15 +811,59 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
   const onMediaChange = () => {
     if (!enabled()) {
       onLeaveOrBlur();
+      if (topLayer && ring.matches(":popover-open")) ring.hidePopover();
       ring.remove();
     }
   };
 
-  window.addEventListener("pointermove", onPointerMove, { passive: true });
-  window.addEventListener("pointerdown", onPointerDown, { passive: true });
-  window.addEventListener("pointerup", onPointerUp, { passive: true });
-  window.addEventListener("pointercancel", onPointerUp, { passive: true });
-  window.addEventListener("scroll", repick, { passive: true });
+  const onTopLayerChange = () => {
+    scheduleRaiseTopLayer(hitAtPoint(px, py));
+  };
+
+  const scrollOpts = { passive: true, capture: true } as const;
+  const scrollBound = new Set<EventTarget>();
+  const observerOpts: MutationObserverInit = { attributes: true, attributeFilter: ["open", "popover"], subtree: true };
+  const topLayerObserver = new MutationObserver(onTopLayerChange);
+
+  const bindScroll = (target: EventTarget) => {
+    if (scrollBound.has(target)) return;
+    scrollBound.add(target);
+    target.addEventListener("scroll", repick, scrollOpts);
+  };
+  const unbindScroll = (target: EventTarget) => {
+    if (!scrollBound.has(target)) return;
+    target.removeEventListener("scroll", repick, scrollOpts);
+    scrollBound.delete(target);
+  };
+  const bindRoot = (root: Document | ShadowRoot) => {
+    if (root instanceof ShadowRoot) {
+      bindScroll(root);
+      topLayerObserver.observe(root, observerOpts);
+    } else {
+      bindScroll(root);
+      bindScroll(root.documentElement);
+      topLayerObserver.observe(root.documentElement, observerOpts);
+    }
+  };
+  const unbindRoot = (root: Document | ShadowRoot) => {
+    if (root instanceof ShadowRoot) {
+      unbindScroll(root);
+    } else {
+      unbindScroll(root);
+      unbindScroll(root.documentElement);
+    }
+  };
+  bindScroll(window);
+  bindScroll(document);
+  topLayerObserver.observe(document.documentElement, observerOpts);
+  for (const r of extraRoots) bindRoot(r);
+  document.addEventListener("toggle", onTopLayerChange, { capture: true });
+
+  window.addEventListener("pointermove", onPointerMove, { passive: true, capture: true });
+  window.addEventListener("pointerdown", onPointerDown, { passive: true, capture: true });
+  window.addEventListener("pointerup", onPointerUp, { passive: true, capture: true });
+  window.addEventListener("pointercancel", onPointerUp, { passive: true, capture: true });
+  window.addEventListener("scroll", repick, scrollOpts);
   window.addEventListener("resize", repick, { passive: true });
   window.addEventListener(EVT.shift, repick);
   window.addEventListener("blur", onLeaveOrBlur);
@@ -619,8 +873,37 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
   document.documentElement.addEventListener("pointerleave", onLeaveOrBlur);
   reduce.addEventListener("change", onMediaChange);
   fine.addEventListener("change", onMediaChange);
+  forcedColors.addEventListener("change", onMediaChange);
 
   const handle: CursorHandle = {
+    get enabled() {
+      return enabled();
+    },
+    setEnabled(on: boolean) {
+      if (destroyed) return;
+      userEnabled = Boolean(on);
+      if (!enabled()) onLeaveOrBlur();
+      else if (userEnabled) kick();
+    },
+    addRoot(root: Document | ShadowRoot) {
+      if (destroyed) return;
+      if (root !== document && !(root instanceof ShadowRoot)) {
+        throw new TypeError("Invalid cursor root");
+      }
+      if (extraRootSet.has(root)) return;
+      validateSelector(selector, "selector", root instanceof ShadowRoot ? root : root);
+      if (ignore) validateSelector(ignore, "ignore", root instanceof ShadowRoot ? root : root);
+      extraRoots.push(root);
+      extraRootSet.add(root);
+      bindRoot(root);
+    },
+    removeRoot(root: Document | ShadowRoot) {
+      if (!extraRootSet.has(root)) return;
+      const i = extraRoots.indexOf(root);
+      if (i >= 0) extraRoots.splice(i, 1);
+      extraRootSet.delete(root);
+      unbindRoot(root);
+    },
     setHideNative(hide: boolean) {
       if (destroyed) return;
       hideNative = Boolean(hide);
@@ -638,6 +921,8 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       destroyed = true;
       if (activeCursor === handle) activeCursor = null;
       clearPendingWork();
+      cancelAnimationFrame(topLayerRaf);
+      topLayerRaf = 0;
       releaseTarget(true);
       for (const el of [...returning.keys()]) {
         const rec = returning.get(el)!;
@@ -650,12 +935,19 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       idleHidden = false;
       visible = false;
       root.classList.remove(CLS.cursorHidden);
+      if (topLayer && ring.matches(":popover-open")) ring.hidePopover();
       ring.remove();
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
-      window.removeEventListener("scroll", repick);
+      window.removeEventListener("pointermove", onPointerMove, { capture: true });
+      window.removeEventListener("pointerdown", onPointerDown, { capture: true });
+      window.removeEventListener("pointerup", onPointerUp, { capture: true });
+      window.removeEventListener("pointercancel", onPointerUp, { capture: true });
+      window.removeEventListener("scroll", repick, scrollOpts);
+      for (const target of [...scrollBound]) {
+        target.removeEventListener("scroll", repick, scrollOpts);
+      }
+      scrollBound.clear();
+      topLayerObserver.disconnect();
+      document.removeEventListener("toggle", onTopLayerChange, { capture: true });
       window.removeEventListener("resize", repick);
       window.removeEventListener(EVT.shift, repick);
       window.removeEventListener("blur", onLeaveOrBlur);
@@ -665,6 +957,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       document.documentElement.removeEventListener("pointerleave", onLeaveOrBlur);
       reduce.removeEventListener("change", onMediaChange);
       fine.removeEventListener("change", onMediaChange);
+      forcedColors.removeEventListener("change", onMediaChange);
     },
   };
   activeCursor = handle;

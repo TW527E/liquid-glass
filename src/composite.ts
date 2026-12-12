@@ -17,7 +17,7 @@
 // a static image added on top (plus-lighter). Map, mask and highlight are drawn once per card
 // size. Same optics as the WebGL rim shader (see optics.ts), so both paths look alike.
 
-import { bakeFrostChecked, type Background } from "./gl";
+import { bakeFrostChecked, releaseIdleBaker, type Background } from "./gl";
 import { applyImagePolicy } from "./background";
 import { EVT, syncDrift } from "./env";
 import { currentShift } from "./overscroll";
@@ -424,6 +424,7 @@ export function initComposite(
   bg: Background,
   targets: Set<HTMLElement>,
   wanted: { readonly matches: boolean },
+  failure: (card: HTMLElement, reason: "image-security" | "webgl-unavailable") => void,
 ): GlassComposite {
   const { img: bgImg, root: bgRoot, scrim: bgScrim } = bg;
   const panes = new Map<HTMLElement, Pane>();
@@ -712,8 +713,11 @@ export function initComposite(
         if (!res.ok) {
           if (res.reason === "tainted") {
             taintedFor = key;
-            for (const p of panes.values()) delete p.card.dataset.refractReady;
-          }
+            for (const p of panes.values()) {
+              delete p.card.dataset.refractReady;
+              failure(p.card, "image-security");
+            }
+          } else failure(pane.card, "webgl-unavailable");
           return;
         }
         frostUrls.set(blur, "");
@@ -738,7 +742,7 @@ export function initComposite(
         if (isSharp) applyImagePolicy(layer.img, bgImg, href);
         else layer.img.removeAttribute("crossorigin");
         if (layer.img.getAttribute("src") === href) continue;
-        layer.img.addEventListener("load", () => syncDrift(bgImg, layer.img), { once: true });
+        layer.img.onload = () => syncDrift(bgImg, layer.img);
         layer.img.src = href;
       }
     }
@@ -841,9 +845,12 @@ export function initComposite(
     pane.alive = false;
     pane.key = "";
     clearPaneVisuals(pane);
+    pane.frost.img.onload = pane.sharp.img.onload = null;
     pane.box.remove();
+    if (defs && !defs.childElementCount) defs.remove();
     resize.unobserve(card);
     panes.delete(card);
+    if (!panes.size) releaseIdleBaker();
   };
 
   return {

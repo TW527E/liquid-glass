@@ -1,22 +1,15 @@
-// Whether this device keeps up with the full glass.
-//
-// Everything starts on. If frames keep dropping while the page scrolls or the mouse moves,
-// step down one tier, at most twice:
-// 1. Fade the WebGL rim out while scrolling (<html class="lg-fade-rim">, as on phones).
-//    Only where WebGL is the main path (no compositor glass); the compositor path, which runs
-//    no script while scrolling, goes straight to the next.
-// 2. Lite mode (<html class="lg-lite">): no refraction, plain frosted glass.
-// Each tier is remembered for a few hours so the page does not flip between them.
-// Turning lite on by hand wins and switches the automatic check off; turning it off again goes
-// back to full refraction with the automatic check on.
-
+// Measure each instance independently. Only the user's manual lite choice is global.
 import { CLS, EVT, root } from "./env";
 
+export type Tier = "auto" | "full" | "move" | "lite";
 export interface PerfOptions {
-  /** localStorage key prefix. */
+  /** localStorage key prefix used by older versions. */
   storagePrefix?: string;
-  /** Hours an automatic step-down is remembered before the device is measured again. */
   rememberHours?: number;
+  /** A single {level, at} record, also usable with GM_getValue / GM_setValue. */
+  key?: string;
+  storage?: { get(key: string): unknown; set(key: string, value: { level: number; at: number }): void };
+  rememberMs?: number;
 }
 
 /** Frames per measurement window. */
@@ -42,10 +35,9 @@ const STEADY_SHARE = 0.8;
 /** Keep measuring this long after the last scroll or mouse move (ms). */
 const ACTIVE_MS = 200;
 
-let keys = { lite: "lg-perf-lite", fade: "lg-perf-fade", choice: "lg-perf-mode" };
-let rememberMs = 5 * 3_600_000;
-
-export const isLite = () => root.classList.contains(CLS.lite);
+let prefix = "lg-perf";
+let manual = false;
+const sessions = new Set<{ level: number; auto(): boolean; reset(): void; change(): void }>();
 
 function read(key: string): string | null {
   try {
@@ -65,59 +57,72 @@ function write(key: string, value: string | null) {
   }
 }
 
-function remembered(key: string): boolean {
-  const at = Number(read(key));
-  if (at && Date.now() - at < rememberMs) return true;
-  write(key, null);
-  return false;
-}
-
-/** The user's own choice: "lite", "full" or null for automatic. */
 export function perfChoice(): "lite" | "full" | null {
-  const value = read(keys.choice);
+  const value = read(`${prefix}-mode`);
   return value === "lite" || value === "full" ? value : null;
 }
 
-function slowDown() {
-  const rimTier = root.classList.contains(CLS.gl) && !root.classList.contains(CLS.composite);
-  if (rimTier && !root.classList.contains(CLS.fadeRim)) {
-    root.classList.add(CLS.fadeRim);
-    write(keys.fade, String(Date.now()));
-    return;
-  }
-  root.classList.add(CLS.lite);
-  write(keys.lite, String(Date.now()));
-  document.dispatchEvent(new CustomEvent(EVT.lite));
+export const isLite = () => root.classList.contains(CLS.lite);
+export const manualLite = () => manual;
+
+// Preserve the old root classes and events for single-instance sites. No renderer reads them.
+function sync() {
+  const single = sessions.size === 1 ? sessions.values().next().value : null;
+  const level = single?.auto() ? single.level : 0;
+  root.classList.toggle(CLS.fadeRim, !manual && level === 1);
+  const lite = manual || level === 2;
+  if (lite === isLite()) return;
+  root.classList.toggle(CLS.lite, lite);
+  document.dispatchEvent(new CustomEvent(lite ? EVT.lite : EVT.full));
 }
 
-/**
- * Switch lite mode by hand. On is remembered and stops the automatic check; off returns to the
- * best tier with the automatic check measuring again, so a device that really cannot keep up
- * still steps down.
- */
 export function setLite(on: boolean) {
-  write(keys.choice, on ? "lite" : null);
-  write(keys.lite, null);
-  write(keys.fade, null);
-  // Off means the best tier.
-  root.classList.remove(CLS.fadeRim);
-  if (on === isLite()) return;
-  root.classList.toggle(CLS.lite, on);
-  document.dispatchEvent(new CustomEvent(on ? EVT.lite : EVT.full));
+  manual = on;
+  write(`${prefix}-mode`, on ? "lite" : null);
+  write(`${prefix}-lite`, null);
+  write(`${prefix}-fade`, null);
+  for (const session of sessions) if (session.auto()) session.reset();
+  sync();
+  for (const session of sessions) session.change();
 }
 
-/** Call before the glass starts, so a remembered lite mode never draws refraction at all. */
-export function initPerf(options: PerfOptions = {}): { destroy(): void } {
-  const prefix = options.storagePrefix ?? "lg-perf";
-  keys = { lite: `${prefix}-lite`, fade: `${prefix}-fade`, choice: `${prefix}-mode` };
-  if (options.rememberHours !== undefined) rememberMs = options.rememberHours * 3_600_000;
-
-  // "full" was stored by earlier versions for lite turned off by hand: that now means automatic.
-  if (read(keys.choice) === "full") write(keys.choice, null);
-  const chosen = perfChoice();
-  if (chosen === "lite" || (!chosen && remembered(keys.lite))) root.classList.add(CLS.lite);
-  else if (!chosen && remembered(keys.fade)) root.classList.add(CLS.fadeRim);
-  // Listeners stay on while lite: turning lite off by hand starts measuring again.
+export function initPerf(
+  options: PerfOptions | false,
+  auto: () => boolean,
+  canMove: () => boolean,
+  change: () => void,
+) {
+  const config = options || {};
+  const base = config.storagePrefix ?? "lg-perf";
+  const key = config.key ?? base;
+  const modern = config.key !== undefined || !!config.storage;
+  const remember = config.rememberMs ?? (config.rememberHours ?? 5) * 3_600_000;
+  if (!sessions.size) {
+    prefix = base;
+    if (perfChoice() === "full") write(`${prefix}-mode`, null);
+    manual = manual || isLite() || perfChoice() === "lite";
+  }
+  const recent = (at: number) => at > 0 && Date.now() - at < remember;
+  function saved() {
+    if (!options) return 0;
+    if (!modern) return recent(Number(read(`${base}-lite`))) ? 2 : recent(Number(read(`${base}-fade`))) ? 1 : 0;
+    try {
+      const record = config.storage ? config.storage.get(key) : JSON.parse(read(key) ?? "null");
+      return record && recent(record.at) && (record.level === 1 || record.level === 2) ? record.level : 0;
+    } catch {
+      return 0;
+    }
+  }
+  function save(level: number) {
+    if (!options) return;
+    const value = { level, at: level ? Date.now() : 0 };
+    if (!modern) {
+      write(`${base}-fade`, level === 1 ? String(value.at) : null);
+      write(`${base}-lite`, level === 2 ? String(value.at) : null);
+    } else if (config.storage) {
+      try { config.storage.set(key, value); } catch { /* Site data may be blocked. */ }
+    } else write(key, level ? JSON.stringify(value) : null);
+  }
 
   // The fastest frame seen is roughly the display interval; capped at 60Hz so a device that is
   // slow from the start can still be caught.
@@ -129,8 +134,20 @@ export function initPerf(options: PerfOptions = {}): { destroy(): void } {
   let raf = 0;
   let destroyed = false;
 
+  function reset() {
+    cancelAnimationFrame(raf);
+    raf = last = strikes = session.level = 0;
+    frames = [];
+    best = 1000 / 60;
+    save(0);
+  }
+  const session = { level: saved(), auto, reset, change };
+  sessions.add(session);
+  sync();
+  const measuring = () => options && auto() && !manual && session.level < 2;
   const frame = (time: number) => {
     raf = 0;
+    if (!measuring()) return;
     if (last) {
       const d = time - last;
       if (d > STALL_MS) {
@@ -149,8 +166,11 @@ export function initPerf(options: PerfOptions = {}): { destroy(): void } {
         if (strikes >= STRIKES) {
           // Measure again after each step; still too slow and it steps again.
           strikes = 0;
-          slowDown();
-          if (isLite()) return;
+          session.level = session.level === 0 && canMove() ? 1 : 2;
+          save(session.level);
+          sync();
+          change();
+          if (!measuring()) return;
         }
       }
     }
@@ -163,7 +183,7 @@ export function initPerf(options: PerfOptions = {}): { destroy(): void } {
     }
   };
   const wake = () => {
-    if (destroyed || isLite() || perfChoice() === "lite") return;
+    if (destroyed || !measuring()) return;
     active = performance.now();
     if (!raf) raf = requestAnimationFrame(frame);
   };
@@ -171,16 +191,27 @@ export function initPerf(options: PerfOptions = {}): { destroy(): void } {
     if (e.pointerType === "mouse") wake();
   };
 
-  window.addEventListener("scroll", wake, { passive: true });
-  window.addEventListener("pointermove", onPointerMove, { passive: true });
+  if (options) {
+    window.addEventListener("scroll", wake, { passive: true, capture: true });
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+  }
 
   return {
+    get level() { return session.level; },
+    sync,
+    wake,
+    reset() {
+      reset();
+      sync();
+      change();
+    },
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      sessions.delete(session);
+      sync();
       cancelAnimationFrame(raf);
-      raf = 0;
-      window.removeEventListener("scroll", wake);
+      window.removeEventListener("scroll", wake, true);
       window.removeEventListener("pointermove", onPointerMove);
     },
   };

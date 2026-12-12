@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Liquid Glass · Surface checks</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../dist/liquid-glass.css">
+</head>
+<body>
+  <output>Checking surfaces…</output>
+  <div id="card" style="height:12000px;border-radius:20px"></div>
+  <script type="module">
+    import { createLiquidGlass } from "../dist/liquid-glass.js";
+    const card = document.querySelector("#card");
+    const output = document.querySelector("output");
+    const states = [];
+    const store = new Map([["test", {level:1, at:Date.now()}]]);
+    const image = new Image();
+    image.src = "bg.webp";
+    await image.decode();
+    const glass = createLiquidGlass({
+      background:{image}, reducedTransparency:"ignore", tier:"auto",
+      perf:{key:"test", storage:store}, onState:state => states.push(state),
+    });
+    function check(ok, message) {
+      if (!ok) {
+        output.textContent = "Failed · " + message;
+        throw new Error(message);
+      }
+    }
+    try {
+      glass.add(card, {local:true});
+      const state = states.at(-1);
+      if (state.renderer === "gl") {
+        check(state.reason === "performance-move" && state.fade, "restore move tier");
+        const canvas = card.querySelector("canvas");
+        check(canvas.height <= Math.ceil(innerHeight * devicePixelRatio), "visible rows only");
+        window.dispatchEvent(new Event("scroll"));
+        await new Promise(requestAnimationFrame);
+        check(canvas.style.opacity === "1", "stationary pane retains its rim");
+        check(states.length === 1, "unchanged state");
+        glass.resetPerformance();
+        check(!states.at(-1).fade && store.get("test").level === 0, "reset");
+        glass.setTier("lite");
+        check(states.at(-1).reason === "manual-lite" && !card.querySelector("canvas"), "lite teardown");
+        glass.setTier("full");
+        check(states.at(-1).renderer === "gl", "restore refraction");
+        glass.update(card, {opacity:1, tint:[0,0,0], highlight:false});
+        const rim = card.querySelector("canvas");
+        const topPixel = () => rim.getContext("2d").getImageData(Math.floor(rim.width / 2), 0, 1, 1).data[0];
+        const dark = topPixel();
+        glass.update(card, {highlight:true});
+        check(topPixel() > dark, "rim is above opaque tint");
+      } else {
+        check(state.renderer === "solid" || state.renderer === "blur", "fallback");
+      }
+      for (let i = 0; i < 12; i++) {
+        glass.update(card, {blur:i, compactEdges:true, extendTop:()=>8});
+        check(card.querySelectorAll(".lg-surface").length === 1, "one layer");
+        glass.remove(card);
+        check(!card.querySelector(".lg-surface, canvas"), "remove");
+        check(!card.style.position && !card.style.isolation, "restore host styles");
+        glass.add(card, {local:true});
+      }
+      output.textContent = "Passed · " + state.renderer + " · " + state.reason;
+    } finally {
+      glass.destroy();
+      check(!card.hasAttribute("data-lg-surface") && !card.childElementCount, "destroy");
+      check(states.at(-1)?.renderer === "off", "final state");
+      card.remove();
+    }
+  </script>
+</body>
+</html>

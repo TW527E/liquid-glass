@@ -1,6 +1,6 @@
 {
   "name": "@tw527e/liquid-glass",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Liquid glass cards over a background image: WebGL edge refraction with SVG and CSS fallbacks.",
   "type": "module",
   "license": "MIT",
@@ -21,6 +21,7 @@
     },
     "./style.css": "./dist/liquid-glass.css",
     "./components.css": "./dist/components.css",
+    "./iife": "./dist/liquid-glass.iife.js",
     "./maps/*": "./maps/*"
   },
   "files": [
@@ -30,10 +31,10 @@
   ],
   "scripts": {
     "dev": "vite --config vite.config.ts demo",
-    "build": "vite build && node -e \"const fs=require('fs');fs.copyFileSync('src/liquid-glass.css','dist/liquid-glass.css');fs.copyFileSync('src/components.css','dist/components.css')\" && tsc -p tsconfig.build.json",
+    "build": "vite build && vite build --mode iife && node -e \"const fs=require('fs');fs.copyFileSync('src/liquid-glass.css','dist/liquid-glass.css');fs.copyFileSync('src/components.css','dist/components.css')\" && tsc -p tsconfig.build.json",
     "check": "tsc --noEmit",
     "maps": "node scripts/make-glass-maps.mjs",
-    "prepare": "vite build && node -e \"const fs=require('fs');fs.copyFileSync('src/liquid-glass.css','dist/liquid-glass.css');fs.copyFileSync('src/components.css','dist/components.css')\" && tsc -p tsconfig.build.json"
+    "prepare": "vite build && vite build --mode iife && node -e \"const fs=require('fs');fs.copyFileSync('src/liquid-glass.css','dist/liquid-glass.css');fs.copyFileSync('src/components.css','dist/components.css')\" && tsc -p tsconfig.build.json"
   },
   "devDependencies": {
     "typescript": "^6.0.3",

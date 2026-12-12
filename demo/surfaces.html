@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Liquid Glass · 多實例與效能層級</title>
+  <link rel="stylesheet" href="../dist/liquid-glass.css">
+  <style>
+    body { margin:0; font:16px/1.5 system-ui,sans-serif; background:#182233; color:white }
+    #wall { position:fixed; inset:0; z-index:-2; background-image:url(bg.webp) }
+    main { max-width:1000px; margin:48px auto; padding:0 20px; display:grid; grid-template-columns: 1fr 1fr; gap:20px }
+    section, header { border-radius:24px; padding:26px }
+    header { position:sticky; top:10px; background:#172338f5; z-index:2; grid-column:1/-1 }
+    h1,h2 { margin:0 0 12px }
+    h1 { font-size:24px }
+    label { display:inline-block; margin:4px 15px 4px 0 }
+    select,button { padding:5px 12px; font:inherit; border-radius:10px; border:none }
+    pre { margin:12px 0 0; height:6em; overflow:auto; font-size:13px; color:#98ecff; white-space:pre-wrap }
+    article { grid-column:1/-1; height:12000px; border-radius:28px; padding:0 24px }
+    article p { position:sticky; top:320px; padding:20px 0 }
+    @media(max-width:700px) { main {display:block} header {position:relative} section,article {margin-top:20px} article p {top:0} }
+  </style>
+</head>
+<body>
+  <div id="wall" aria-hidden="true"></div>
+  <main>
+    <header>
+      <h1>固定桌布與獨立玻璃</h1>
+      <label>排列 <select id="fit"><option>cover</option><option>contain</option><option>repeat</option></select></label>
+      <label>位置 <select id="position"><option>center</option><option>top</option><option>bottom</option><option>right 24px bottom 10px</option></select></label>
+      <label>暗度 <input id="dim" type="range" min="0" max="1" step=".05" value=".2"></label>
+      <a style="color:inherit" href="roots.html">Shadow DOM 與對話框</a>
+      <pre id="log" aria-live="polite"></pre>
+    </header>
+    <section id="left">
+      <h2>主欄 · 遵守系統設定</h2>
+      <label>層級 <select><option>full</option><option>auto</option><option>move</option><option>lite</option></select></label>
+      <button>重設效能紀錄</button>
+      <p>使用預設的減少透明度設定。捲動時觀察下方 12,000 px 的時間線。</p>
+    </section>
+    <section id="right">
+      <h2>側欄 · 獨立調整</h2>
+      <label>層級 <select><option>move</option><option>full</option><option>auto</option><option>lite</option></select></label>
+      <label><input type="checkbox" checked> 忽略減少透明度</label>
+      <label>模糊 <input type="range" min="0" max="40" value="14"></label>
+      <p>移動時折射邊暫時消失。高對比強制配色會讓兩欄都顯示實色。</p>
+    </section>
+    <article id="timeline"><p>12,000 px · 捲動時只繪製可見區域。</p></article>
+  </main>
+  <script type="module">
+    import { createLiquidGlass } from "../dist/liquid-glass.js";
+    const $ = selector => document.querySelector(selector);
+    const image = "bg.webp";
+    function layout() {
+      const fit = $("#fit").value, position = $("#position").value, dim = +$("#dim").value;
+      Object.assign($("#wall").style, {
+        backgroundSize: fit === "repeat" ? "auto" : fit, backgroundRepeat: fit === "repeat" ? "repeat" : "no-repeat",
+        backgroundPosition: position, filter: `brightness(${1 - dim})`,
+      });
+      return {image, box: $("#wall"), fit, position, dim};
+    }
+    const background = layout();
+    const tint = [24, 34, 51];
+    const storage = {
+      get: key => JSON.parse(localStorage.getItem(key)),
+      set: (key, value) => localStorage.setItem(key, JSON.stringify(value)),
+    };
+    function onState({renderer, reason, fade}, el) {
+      const log = $("#log");
+      const line = [el.id, renderer, reason, fade && "fade"].filter(Boolean).join(" · ");
+      log.textContent = [line, ...log.textContent.split("\n").slice(0, 11)].join("\n");
+    }
+    const main = createLiquidGlass({ background, tier: "full", onState, perf: {key:"timeline", storage, rememberMs:18000000} });
+    const side = createLiquidGlass({ background, tier: "move", reducedTransparency:"ignore", onState, perf:{key:"panels"} });
+    main.add($("#left"), {local:true, tint, opacity:0.64, blur:18});
+    side.add($("#right"), {local:true, inset:2, tint, opacity:0.64, compactEdges:true, zIndex:-2});
+    main.add($("#timeline"), {radius:28, tint, opacity:0.58, highlight:false});
+    for (const input of document.querySelectorAll("header input, header select")) input.oninput = () => {
+      const next = layout();
+      main.setBackground(next);
+      side.setBackground(next);
+    };
+    $("#left select").onchange = e => main.setTier(e.target.value);
+    $("#right select").onchange = e => side.setTier(e.target.value);
+    $("#left button").onclick = () => main.resetPerformance();
+    $("#right [type=checkbox]").onchange = e => side.setReducedTransparency(e.target.checked ? "ignore" : "respect");
+    $("#right [type=range]").oninput = e => side.update($("#right"), {blur:+e.target.value});
+  </script>
+</body>
+</html>

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Liquid Glass · Shadow DOM 與對話框</title>
+  <style>
+    body { margin:0; padding:8vh 6vw; font:16px/1.65 system-ui,sans-serif; color:#131d2e }
+    #wall { position:fixed; inset:0; z-index:-2; background:center/cover url(bg.webp) }
+    main {display:grid; gap:28px; grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr))}
+    button,a { font:inherit; padding:10px 20px; border:none; background:#182233; color:white; border-radius:20px }
+  </style>
+</head>
+<body>
+  <div id="wall"></div>
+  <main><div id="open"></div><div id="closed"></div></main>
+  <p><button>開啟封閉根節點的對話框</button> <a href="surfaces.html">多實例與效能層級</a></p>
+  <script type="module">
+    import { createLiquidGlass, injectStyles } from "../dist/liquid-glass.js";
+    const glass = createLiquidGlass({background:{image:"bg.webp"}, tier:"full"});
+    const options = {local:true, tint:[245,248,255], opacity:.72};
+    for (const mode of ["open", "closed"]) {
+      const root = document.getElementById(mode).attachShadow({mode});
+      root.innerHTML = `<style>
+        section { height:52vh; overflow:auto; border-radius:28px; padding:0 20px }
+        h2 {position:sticky; top:10px; padding:16px; border-radius:18px}
+        p {height:96px}
+        dialog {border:none; background:transparent; color:inherit; border-radius:24px; padding:32px}
+        dialog::backdrop {background:#09233d55}
+        button {font:inherit}
+      </style>
+      <section><h2>${mode} · 捲動容器</h2>
+      ${Array.from({length:14},(_,i)=>`<p>${i+1}　標題黏在頂端，背景保持固定。</p>`).join("")}</section>`;
+      injectStyles(root);
+      glass.add(root.querySelector("section"), options);
+      glass.add(root.querySelector("h2"), {...options, compactEdges:true, extendTop:()=>6});
+      if (mode === "closed") {
+        const dialog = document.createElement("dialog");
+        dialog.innerHTML = "<form method='dialog'><h2>封閉根節點 · showModal()</h2><button>關閉</button></form>";
+        root.append(dialog);
+        document.querySelector("button").onclick = () => {
+          dialog.showModal();
+          glass.add(dialog, {...options, blur:24, radius:24});
+        };
+        dialog.onclose = () => glass.remove(dialog);
+      }
+    }
+  </script>
+</body>
+</html>

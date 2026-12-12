@@ -10,24 +10,39 @@
 // - No real GPU (software rendering), lite mode, or prefers-reduced-transparency: plain CSS
 //   frosted glass. Refraction drawn on the CPU costs more than it is worth.
 
-import { CLS, EVT, glSupported, hardwareGpu, isChromium, isFirefox, root } from "./env";
+import { CLS, glSupported, hardwareGpu, isChromium, isFirefox, root } from "./env";
 import { compositeFits, compositeSupported, initComposite } from "./composite";
 import { initCursor, type CursorHandle, type CursorOptions } from "./cursor";
 import { initGlass, type Background } from "./gl";
 import { initPointerLight } from "./light";
 import { initOverscroll } from "./overscroll";
-import { initPerf, isLite, setLite, type PerfOptions } from "./perf";
+import { initPerf, manualLite, setLite, type PerfOptions, type Tier } from "./perf";
+import { initSurfaces, type GlassState, type Reason, type StateCallback, type SurfaceOptions } from "./surfaces";
+import type { BackgroundOptions } from "./wallpaper";
 import { initSvg } from "./svg";
 
 export { preload, showBackground } from "./background";
-export { initCursor, type CursorEffect, type CursorHandle, type CursorOptions } from "./cursor";
+export {
+  initCursor,
+  type CursorEffect,
+  type CursorHandle,
+  type CursorOptions,
+  type CursorResolveResult,
+} from "./cursor";
 export { isLite, perfChoice, setLite } from "./perf";
 export { CLS, EVT } from "./env";
 export * as optics from "./optics";
+export { componentsCss, css, injectStyles, liquidGlassCss, type InjectStylesOptions } from "./styles";
+
+export type { PerfOptions, Tier, BackgroundOptions, GlassState, Reason, StateCallback, SurfaceOptions };
+export type ReducedTransparency = "respect" | "ignore";
 
 export interface LiquidGlassOptions {
   /** The fixed background container: `.lg-bg` holding `img.lg-bg__img` and `.lg-bg__scrim`. Default: `.lg-bg`. */
-  background?: HTMLElement | string;
+  background?: HTMLElement | string | BackgroundOptions;
+  reducedTransparency?: ReducedTransparency;
+  tier?: Tier;
+  onState?: StateCallback;
   /** Glass surfaces lit by the pointer light. Default: `.lg-glass`. */
   glass?: string;
   /** Surfaces that also refract. Default: `[data-lg-refract]`. */
@@ -42,7 +57,8 @@ export interface LiquidGlassOptions {
   /**
    * Fade the WebGL rim out while the page scrolls and draw it again once scrolling stops, leaving
    * only the frost. Off by default: the glass keeps refracting while scrolling. Devices that drop
-   * frames do this anyway (see perf).
+   * frames do this anyway (see perf). For auto-tier configured surfaces, this sets fade without
+   * reporting a manual tier change.
    */
   fadeOnScroll?: boolean;
   /**
@@ -67,8 +83,13 @@ export interface LiquidGlass {
   readonly mode: "composite" | "gl" | "backdrop" | "mirror" | "css";
   /** Active magnetic pointer handle when `options.cursor` is enabled, else null. */
   readonly cursor: CursorHandle | null;
-  /** Start glass on a surface added after init (it needs the `.lg-glass` class). */
-  add(el: HTMLElement): void;
+  /** Options opt into glass even without matching the selectors. */
+  add(el: HTMLElement, options?: SurfaceOptions): void;
+  update(el: HTMLElement, options: SurfaceOptions): void;
+  setBackground(background: BackgroundOptions): void;
+  setReducedTransparency(value: ReducedTransparency): void;
+  setTier(tier: Tier): void;
+  resetPerformance(): void;
   remove(el: HTMLElement): void;
   /** Something changed that no event reports (a custom property, say): redraw. */
   refresh(): void;
@@ -127,6 +148,10 @@ function resolveSameOriginMaps(maps: string | undefined): string | null {
   }
 }
 
+// Mirror active engines to the old root classes without letting one destroy() remove another's.
+const owners = new Map<string, number>();
+const handled = new WeakSet<Event>();
+
 export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass {
   // Validate all options before registering any global listeners or observers
   const glassSel = options.glass ?? ".lg-glass";
@@ -136,7 +161,9 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
   const lit = new Set(queryAll(glassSel, "glass"));
   const targets = new Set(queryAll(refractSel, "refract"));
   const page = options.overscroll === null ? null : pickElement(options.overscroll, null, "overscroll");
-  const bgRoot = pickElement(options.background, ".lg-bg", "background");
+  const input = options.background;
+  let wallpaper = input && typeof input === "object" && "image" in input ? input : null;
+  const bgRoot = wallpaper ? null : pickElement(input as HTMLElement | string | undefined, ".lg-bg", "background");
   const imgNode = bgRoot?.querySelector(".lg-bg__img");
   const img = imgNode instanceof HTMLImageElement ? imgNode : null;
   const scrimNode = bgRoot?.querySelector(".lg-bg__scrim");
@@ -151,54 +178,130 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
   }
   const cursor = options.cursor ? initCursor(options.cursor === true ? {} : options.cursor) : null;
 
-  const perf = options.perf !== false ? initPerf(options.perf ?? {}) : null;
-  const light = initPointerLight(lit);
+  let tier = options.tier ?? "auto";
+  let explicitTier = options.tier !== undefined;
+  let reduced = options.reducedTransparency ?? "respect";
+  let destroyed = false;
+  let liteTimer = 0;
+  let moveTimer = 0;
+  let light = lit.size ? initPointerLight(lit) : null;
   const overscroll = page ? initOverscroll(page) : null;
   const reduce = window.matchMedia("(prefers-reduced-transparency: reduce)");
-
-  type Engine = {
-    apply(): void;
-    add(el: HTMLElement): void;
-    remove(el: HTMLElement): void;
-    invalidate(): void;
-    destroy(): void;
-  };
-  let mode: LiquidGlass["mode"] = "css";
+  const forced = window.matchMedia("(forced-colors: active)");
+  const wide = window.matchMedia("(min-width: 960px)");
+  // Polling matches inside a rendering loop can consume a media change before its event fires.
+  let reducing = reduce.matches;
+  let contrast = forced.matches;
+  const backdrop = CSS.supports("backdrop-filter", "blur(1px)") || CSS.supports("-webkit-backdrop-filter", "blur(1px)");
+  const software = want === "auto" && hardwareGpu() === false;
+  const canGl = !software && want !== "svg" && glSupported();
+  const canComposite = !!bgRoot && canGl && compositeSupported() &&
+    (want === "composite" || (want === "auto" && (isChromium() || isFirefox())));
+  let mode: LiquidGlass["mode"] = wallpaper && canGl ? "gl" : "css";
+  type Engine = ReturnType<typeof initGlass>;
   const engines: Engine[] = [];
-  const addedClasses: string[] = [];
+  const addedClasses = new Set<string>();
   const addClasses = (...names: string[]) => {
     for (const c of names) {
-      if (!root.classList.contains(c)) {
-        root.classList.add(c);
-        addedClasses.push(c);
-      }
+      if (addedClasses.has(c) || (!owners.has(c) && root.classList.contains(c))) continue;
+      root.classList.add(c);
+      owners.set(c, (owners.get(c) ?? 0) + 1);
+      addedClasses.add(c);
     }
   };
-  /** Which engine takes a card added later. */
-  let route: (el: HTMLElement) => Engine | undefined = () => undefined;
-  let wide: MediaQueryList | null = null;
-  let onWideChange: (() => void) | null = null;
+  const clearEngines = () => {
+    for (const engine of engines) engine.destroy();
+    engines.length = 0;
+    for (const c of addedClasses) {
+      const count = owners.get(c)! - 1;
+      if (count) owners.set(c, count);
+      else {
+        owners.delete(c);
+        root.classList.remove(c);
+      }
+    }
+    addedClasses.clear();
+  };
+  const configured = new Map<HTMLElement, SurfaceOptions>();
+  const states = new Map<HTMLElement, GlassState>();
+  const failures = new Map<HTMLElement, Reason>();
+  const emit = (state: GlassState, el: HTMLElement) => {
+    const last = states.get(el);
+    if (last?.renderer === state.renderer && last.reason === state.reason && last.fade === state.fade) return;
+    states.set(el, state);
+    options.onState?.(state, el);
+    configured.get(el)?.onState?.(state, el);
+  };
+  const perf = initPerf(options.perf ?? {}, () => tier === "auto",
+    () => explicitTier || !!configured.size || mode === "gl", () => apply(true));
+  const lite = () => tier === "lite" || (tier === "auto" && (manualLite() || perf.level === 2));
+  const move = () => tier === "move" || (tier === "auto" && perf.level === 1);
+  const fade = () => move() || (tier === "auto" && !!options.fadeOnScroll);
+  const solid = (): Reason | undefined => contrast ? "forced-colors"
+    : reducing && reduced === "respect" ? "reduced-transparency"
+    : !backdrop ? "backdrop-unavailable" : undefined;
+  const full = { get matches() { return !solid() && !lite(); } };
+  function current(path: LiquidGlass["mode"], failure?: Reason): GlassState {
+    const reason = solid();
+    if (reason) return { renderer: "solid", reason };
+    if (lite()) return { renderer: "blur", reason: tier === "lite" || manualLite() ? "manual-lite" : "performance-lite" };
+    if (software) return { renderer: "blur", reason: "software-gpu" };
+    if (failure) return { renderer: "blur", reason: failure };
+    if (path === "css") return { renderer: "blur", reason: "webgl-unavailable" };
+    const state: GlassState = { renderer: path, fade: move() || (path === "gl" && fade()) };
+    if (move()) state.reason = tier === "move" ? "manual-move" : "performance-move";
+    return state;
+  }
 
+  let surfaces: ReturnType<typeof initSurfaces> | undefined;
+  const custom = () => surfaces ??= initSurfaces(wallpaper ?? (img && { image: img }),
+    () => current(canGl ? "gl" : "css", !wallpaper && !img ? "image-unavailable" : undefined), emit, perf.wake);
+  function configure(el: HTMLElement, opts: SurfaceOptions) {
+    if (targets.delete(el)) {
+      for (const engine of engines) engine.remove(el);
+      visibility?.unobserve(el);
+      failures.delete(el);
+      delete el.dataset.lgPath;
+    }
+    configured.set(el, opts);
+    el.dataset.lgReduced = reduced;
+    custom().add(el, opts);
+  }
+
+  function report(el: HTMLElement) {
+    if (!options.onState || !targets.has(el) || destroyed) return;
+    const rect = el.getBoundingClientRect();
+    if (!el.isConnected || !rect.width || !rect.height || rect.bottom <= 0 || rect.top >= innerHeight ||
+        rect.right <= 0 || rect.left >= innerWidth) return emit({ renderer: "off", reason: "not-visible" }, el);
+    const path = el.dataset.lgPath as LiquidGlass["mode"];
+    const svgNarrow = !wide.matches && (path === "mirror" || path === "backdrop");
+    const failure = !img?.complete || !img.naturalWidth ? "image-unavailable" : failures.get(el);
+    emit(current(svgNarrow ? "css" : path, failure), el);
+  }
+  const visibility = options.onState ? new IntersectionObserver(entries => {
+    for (const entry of entries) report(entry.target as HTMLElement);
+  }) : null;
+  const imageChanged = () => {
+    failures.clear();
+    for (const el of targets) report(el);
+  };
+  img?.addEventListener("load", imageChanged);
+  img?.addEventListener("error", imageChanged);
+  const failure = (el: HTMLElement, reason?: Reason) => {
+    if (reason) failures.set(el, reason);
+    else failures.delete(el);
+    report(el);
+  };
+  let route: (el: HTMLElement) => Engine | undefined = () => undefined;
   if (bgRoot && img && scrim) {
     const bg: Background = { root: bgRoot, img, scrim };
-    const full = { get matches() { return !reduce.matches && !isLite(); } };
-    // Software rendering: straight to frosted glass (a forced engine still runs, for testing)
-    const software = want === "auto" && hardwareGpu() === false;
-    // Safari is left out until its SVG filters on HTML elements are tested
-    const canComposite =
-      !software && compositeSupported() && (want === "composite" || (want === "auto" && (isChromium() || isFirefox())));
-    const canGl = !software && glSupported() && (want === "auto" || want === "gl" || want === "composite");
     let glEngine: Engine | undefined;
     let compEngine: Engine | undefined;
     const glTargets = new Set<HTMLElement>();
     const compTargets = new Set<HTMLElement>();
     const fitsComposite = (el: HTMLElement) => el.dataset.lgEngine !== "gl" && compositeFits(el);
-    // WebGL starts only when some card needs it: on its own where the compositor path is missing,
-    // or for the cards that path cannot take (sticky, nested scroller, very tall). A page drawn
-    // wholly by the compositor never creates a WebGL context, and is never marked as WebGL, so
-    // the automatic step-down goes straight from refraction to frosted glass.
     const startGl = (): Engine => {
-      glEngine = initGlass(bg, glTargets, full, { fadeOnScroll: options.fadeOnScroll });
+      glEngine = initGlass(bg, glTargets, full, { fadeOnScroll: fade, failure });
       engines.push(glEngine);
       if (!canComposite) mode = "gl";
       addClasses(CLS.liquid, CLS.gl);
@@ -206,7 +309,7 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     };
     if (canComposite) {
       for (const el of targets) (fitsComposite(el) || !canGl ? compTargets : glTargets).add(el);
-      compEngine = initComposite(bg, compTargets, full);
+      compEngine = initComposite(bg, compTargets, full, failure);
       engines.push(compEngine);
       mode = "composite";
       addClasses(CLS.liquid, CLS.composite);
@@ -217,25 +320,22 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     }
     if (compEngine || glEngine) {
       route = (el) => {
-        if (compEngine && (fitsComposite(el) || !canGl)) return compEngine;
-        if (glEngine) return glEngine;
-        const gl = startGl();
-        gl.apply();
-        return gl;
+        if (compEngine && (fitsComposite(el) || !canGl)) {
+          el.dataset.lgPath = "composite";
+          return compEngine;
+        }
+        el.dataset.lgPath = "gl";
+        return glEngine ?? startGl();
       };
     } else if (mapsUrl && !software && want !== "gl") {
       mode = isChromium() ? "backdrop" : "mirror";
-      // Narrow screens (phones) skip it: battery, and easier reading.
-      // (hover: hover) is not checked: some Linux desktops report no mouse through a virtual pointer.
-      wide = window.matchMedia("(min-width: 960px)");
-      const wanted = { get matches() { return wide!.matches && !reduce.matches && !isLite(); } };
-      const svg = initSvg(bg, mapsUrl, mode, targets, wanted);
+      const wanted = { get matches() { return wide.matches && full.matches; } };
+      const svg = initSvg(bg, mapsUrl, mode, new Set(targets), wanted);
       engines.push(svg);
       route = () => svg;
-      onWideChange = () => svg.apply();
-      wide.addEventListener("change", onWideChange);
       addClasses(CLS.liquid, mode === "backdrop" ? CLS.backdrop : CLS.mirror);
     }
+    for (const el of targets) el.dataset.lgPath = glTargets.has(el) ? "gl" : mode;
   }
 
   // Lite toggle buttons: the library switches lite mode and keeps them in step with it, the
@@ -243,7 +343,8 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
   const liteSel = options.liteToggle === undefined ? "[data-lg-lite-toggle]" : options.liteToggle;
   const liteButtons = liteSel === null ? [] : queryAll(liteSel, "liteToggle");
   const syncLiteButtons = () => {
-    const on = isLite();
+    if (tier !== "auto") return;
+    const on = lite();
     for (const btn of liteButtons) {
       btn.setAttribute("aria-pressed", String(on));
       const title = on ? btn.dataset.lgTitleOn : btn.dataset.lgTitleOff;
@@ -253,74 +354,163 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
       }
     }
   };
-  const onLiteClick = () => setLite(!isLite());
+  const onLiteClick = (event: Event) => {
+    if (tier !== "auto" || handled.has(event)) return;
+    handled.add(event);
+    setLite(!lite());
+  };
   for (const btn of liteButtons) btn.addEventListener("click", onLiteClick);
-  document.addEventListener(EVT.lite, syncLiteButtons);
-  document.addEventListener(EVT.full, syncLiteButtons);
-  syncLiteButtons();
 
-  let destroyed = false;
-  let liteTimer = 0;
-  const apply = () => {
-    if (!destroyed) engines.forEach((e) => e.apply());
-  };
-  const onLite = () => {
+  function apply(animate = false) {
+    if (destroyed) return;
     clearTimeout(liteTimer);
-    liteTimer = window.setTimeout(apply, LITE_FADE);
-  };
-
-  if (engines.length) {
-    reduce.addEventListener("change", apply);
-    // Going lite: take the refraction down once it has faded out
-    document.addEventListener(EVT.lite, onLite);
-    // Leaving lite by hand: back at once
-    document.addEventListener(EVT.full, apply);
+    syncLiteButtons();
+    for (const el of lit) {
+      if (!el.hasAttribute("data-lg-path") && !el.hasAttribute("data-lg-surface")) el.dataset.lgReduced = reduced;
+    }
+    for (const el of targets) {
+      el.dataset.lgReduced = reduced;
+      el.toggleAttribute("data-lg-lite", lite());
+      if (!move()) delete el.dataset.lgMoving;
+      report(el);
+    }
+    for (const el of configured.keys()) el.dataset.lgReduced = reduced;
+    surfaces?.apply();
+    const draw = () => engines.forEach(engine => engine.apply());
+    if (animate && lite() && !solid()) liteTimer = window.setTimeout(draw, LITE_FADE);
+    else draw();
+  }
+  const preference = () => {
+    reducing = reduce.matches;
+    contrast = forced.matches;
     apply();
+  };
+  function onScroll() {
+    if (!move() || !full.matches) return;
+    for (const el of targets) el.dataset.lgMoving = "";
+    clearTimeout(moveTimer);
+    moveTimer = window.setTimeout(() => {
+      for (const el of targets) delete el.dataset.lgMoving;
+    }, 140);
+  }
+  reduce.addEventListener("change", preference);
+  forced.addEventListener("change", preference);
+  wide.addEventListener("change", preference);
+  window.addEventListener("scroll", onScroll, { passive: true, capture: true });
+  for (const el of [...targets]) {
+    if (wallpaper) configure(el, {});
+    else visibility?.observe(el);
+  }
+  if (wallpaper) custom();
+  apply();
+
+  function remove(el: HTMLElement) {
+    if (destroyed) return;
+    if (!lit.has(el) && !targets.has(el) && !configured.has(el)) return;
+    light?.remove(el);
+    if (targets.delete(el)) for (const engine of engines) engine.remove(el);
+    visibility?.unobserve(el);
+    surfaces?.remove(el);
+    if (states.has(el)) emit({ renderer: "off" }, el);
+    configured.delete(el);
+    states.delete(el);
+    failures.delete(el);
+    delete el.dataset.lgPath;
+    delete el.dataset.lgReduced;
+    delete el.dataset.lgLite;
+    delete el.dataset.lgMoving;
   }
 
   return {
-    mode,
+    get mode() { return mode; },
     cursor,
-    add(el) {
+    add(el, opts) {
       if (destroyed) return;
+      if (opts || wallpaper) {
+        configure(el, opts ?? {});
+        return;
+      }
+      light ??= initPointerLight(lit);
       light.add(el);
-      if (el.matches(refractSel)) route(el)?.add(el);
+      el.dataset.lgReduced = reduced;
+      if (el.matches(refractSel)) {
+        targets.add(el);
+        el.dataset.lgPath = mode;
+        el.toggleAttribute("data-lg-lite", lite());
+        visibility?.observe(el);
+        route(el)?.add(el);
+        report(el);
+      }
     },
-    remove(el) {
+    update(el, opts) {
+      if (!destroyed) configure(el, { ...configured.get(el), ...opts });
+    },
+    remove,
+    setBackground(background) {
       if (destroyed) return;
-      light.remove(el);
-      engines.forEach((e) => e.remove(el));
+      wallpaper = background;
+      img?.removeEventListener("load", imageChanged);
+      img?.removeEventListener("error", imageChanged);
+      clearEngines();
+      mode = canGl ? "gl" : "css";
+      surfaces?.setBackground(background);
+      for (const el of [...targets]) configure(el, {});
+      custom();
+    },
+    setTier(value) {
+      if (destroyed) return;
+      explicitTier = true;
+      tier = value;
+      perf.sync();
+      apply();
+    },
+    setReducedTransparency(value) {
+      if (destroyed) return;
+      reduced = value;
+      apply();
+    },
+    resetPerformance() {
+      if (!destroyed) perf.reset();
     },
     refresh() {
       if (destroyed) return;
-      engines.forEach((e) => e.invalidate());
+      engines.forEach(engine => engine.invalidate());
+      surfaces?.apply();
       cursor?.refresh();
     },
     destroy() {
       if (destroyed) return;
       destroyed = true;
       for (const btn of liteButtons) btn.removeEventListener("click", onLiteClick);
-      document.removeEventListener(EVT.lite, syncLiteButtons);
-      document.removeEventListener(EVT.full, syncLiteButtons);
       clearTimeout(liteTimer);
-      liteTimer = 0;
-      if (engines.length) {
-        reduce.removeEventListener("change", apply);
-        document.removeEventListener(EVT.lite, onLite);
-        document.removeEventListener(EVT.full, apply);
+      clearTimeout(moveTimer);
+      reduce.removeEventListener("change", preference);
+      forced.removeEventListener("change", preference);
+      wide.removeEventListener("change", preference);
+      window.removeEventListener("scroll", onScroll, true);
+      img?.removeEventListener("load", imageChanged);
+      img?.removeEventListener("error", imageChanged);
+      visibility?.disconnect();
+      surfaces?.destroy();
+      for (const el of new Set([...lit, ...targets, ...configured.keys()])) {
+        if (!targets.has(el) && !configured.has(el) && (el.dataset.lgPath || el.hasAttribute("data-lg-surface"))) continue;
+        delete el.dataset.lgPath;
+        delete el.dataset.lgReduced;
+        delete el.dataset.lgLite;
+        delete el.dataset.lgMoving;
       }
-      if (wide && onWideChange) wide.removeEventListener("change", onWideChange);
-      for (const e of engines) e.destroy();
-      engines.length = 0;
+      clearEngines();
+      targets.clear();
+      for (const el of states.keys()) emit({ renderer: "off" }, el);
+      configured.clear();
+      states.clear();
+      failures.clear();
       cursor?.destroy();
-      light.destroy();
+      light?.destroy();
       overscroll?.destroy();
-      perf?.destroy();
-      for (const c of addedClasses) root.classList.remove(c);
-      addedClasses.length = 0;
+      perf.destroy();
     },
     setLite,
-    isLite,
+    isLite: lite,
   };
 }
-
