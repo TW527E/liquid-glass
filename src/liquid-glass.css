@@ -244,13 +244,13 @@ html.lg-overscroll body {
 /* ---------- Refraction (data-refract-ready is set once a card's layers exist) ---------- */
 
 /* SVG fallback, Chromium: backdrop-filter references the filter */
-.lg-liquid--backdrop .lg-glass[data-refract-ready] {
+.lg-glass[data-lg-path="backdrop"][data-refract-ready] {
   -webkit-backdrop-filter: var(--lg-refract) blur(var(--lg-blur)) saturate(180%);
   backdrop-filter: var(--lg-refract) blur(var(--lg-blur)) saturate(180%);
 }
 
 /* Every other path draws the card's own glass: no backdrop-filter */
-.lg-liquid:not(.lg-liquid--backdrop) .lg-glass[data-refract-ready] {
+.lg-glass:not([data-lg-path="backdrop"])[data-refract-ready] {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -287,12 +287,12 @@ html.lg-overscroll body {
   display: none;
 }
 
-.lg-liquid:not(.lg-liquid--backdrop) .lg-glass[data-refract-ready][data-lg-far] {
+.lg-glass:not([data-lg-path="backdrop"])[data-refract-ready][data-lg-far] {
   -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-tone);
   backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-tone);
 }
 
-.lg-liquid:not(.lg-liquid--backdrop) .lg-glass--clear[data-refract-ready][data-lg-far] {
+.lg-glass--clear:not([data-lg-path="backdrop"])[data-refract-ready][data-lg-far] {
   -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-clear-tone);
   backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-clear-tone);
 }
@@ -314,7 +314,7 @@ html.lg-overscroll body {
 }
 
 /* Where frames drop (or with fadeOnScroll) the rim fades out while scrolling (gl.ts) */
-.lg-scrolling .lg-refract:not([data-opaque]) > .lg-refract__canvas {
+.lg-refract[data-lg-moving]:not([data-opaque]) > .lg-refract__canvas {
   opacity: 0;
   transition-duration: 0.12s;
 }
@@ -477,12 +477,12 @@ html.lg-overscroll body {
 
 /* Lite mode (perf.ts): back to plain frosted glass underneath first, then fade the copy out,
    so nothing flashes */
-.lg-lite.lg-liquid .lg-glass[data-refract-ready] {
+.lg-glass[data-lg-lite][data-refract-ready] {
   -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(180%);
   backdrop-filter: blur(var(--lg-blur)) saturate(180%);
 }
 
-.lg-lite .lg-glass > .lg-refract {
+.lg-glass[data-lg-lite] > .lg-refract {
   opacity: 0;
   visibility: hidden;
   transition:
@@ -503,6 +503,10 @@ html.lg-overscroll body {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .lg-surface > .lg-refract__canvas {
+    transition: none;
+  }
+
   .lg-bg__img,
   .lg-frost__img,
   .lg-refract__img {
@@ -510,19 +514,48 @@ html.lg-overscroll body {
   }
 }
 
-/* Asked for less transparency: solid cards */
+/* Configured surfaces carry their own fallback inside the host or under it. */
+.lg-glass[data-lg-surface] {
+  background-color: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.lg-glass[data-lg-highlight="off"]::before,
+.lg-glass[data-lg-highlight="off"]::after,
+[data-lg-moving] > .lg-refract > .lg-cg__sharp,
+[data-lg-moving] > .lg-refract > .lg-cg__spec {
+  opacity: 0;
+}
+
 @media (prefers-reduced-transparency: reduce) {
-  .lg-glass,
-  .lg-glass--clear,
-  .lg-liquid .lg-glass[data-refract-ready],
-  .lg-lite.lg-liquid .lg-glass[data-refract-ready] {
+  .lg-glass:not([data-lg-reduced="ignore"]):not([data-lg-surface]) {
     background-color: var(--lg-glass-solid);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
 
+  .lg-glass:not([data-lg-reduced="ignore"])::after,
+  .lg-glass:not([data-lg-reduced="ignore"]) > .lg-refract {
+    display: none !important;
+  }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .lg-glass:not([data-lg-surface]) {
+    background-color: var(--lg-glass-solid);
+  }
+}
+
+@media (forced-colors: active) {
+  .lg-glass:not([data-lg-surface]) {
+    background-color: Canvas;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
   .lg-glass::after,
-  .lg-refract {
+  .lg-glass > .lg-refract {
     display: none !important;
   }
 }
@@ -564,8 +597,16 @@ html.lg-cursor-hidden [data-lg-cursor="native"] * {
   /* Same filter pipeline as the free dot, neutralized: prevents Safari from rebuilding the layer */
   --lg-pointer-no-blur: blur(0) saturate(100%) brightness(1);
   position: fixed;
+  inset: auto;
   top: 0;
   left: 0;
+  right: auto;
+  bottom: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  color-scheme: light dark;
   z-index: var(--lg-cursor-z);
   width: 22px;
   height: 22px;
@@ -599,6 +640,11 @@ html.lg-cursor-hidden [data-lg-cursor="native"] * {
   background: var(--lg-pointer-beam);
 }
 
+.lg-cursor::backdrop {
+  display: none !important;
+  pointer-events: none !important;
+}
+
 .lg-cursor::after {
   content: "";
   position: absolute;
@@ -606,7 +652,27 @@ html.lg-cursor-hidden [data-lg-cursor="native"] * {
   border-radius: inherit;
   background: linear-gradient(180deg, rgb(255 255 255 / 0.22), rgb(255 255 255 / 0) 48%);
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.22s var(--lg-ease);
+}
+
+/* Host-driven ring variants (initCursor variant / data-lg-variant) */
+.lg-cursor[data-lg-variant="nav"].is-snapped {
+  background: transparent;
+  box-shadow:
+    inset 0 1px 0 var(--lg-pointer-snap-edge),
+    inset 0 0 0 1px var(--lg-pointer-edge);
+}
+
+.lg-cursor[data-lg-variant="slider"].is-snapped {
+  border-radius: 7px;
+}
+
+.lg-cursor[data-theme="dark"] {
+  --lg-pointer-snap: rgb(255 255 255 / 0.18);
+  --lg-pointer-wide: rgb(255 255 255 / 0.07);
+  --lg-pointer-beam: rgb(255 255 255 / 0.65);
+  --lg-pointer-edge: rgb(255 255 255 / 0.35);
 }
 
 .lg-cursor.is-visible {

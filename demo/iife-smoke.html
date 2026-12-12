@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <link rel="icon" href="data:," />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Liquid Glass IIFE smoke</title>
+  <style>
+    body { margin: 0; font: 16px system-ui, sans-serif; }
+    .lg-bg { position: fixed; inset: 0; z-index: -1; }
+    .lg-bg__img { width: 100%; height: 100%; object-fit: cover; }
+    .lg-bg__scrim { position: absolute; inset: 0; background: rgb(0 0 0 / 0.2); }
+    .card { margin: 48px auto; max-width: 420px; padding: 24px; min-height: 120px; }
+  </style>
+</head>
+<body>
+  <div class="lg-bg" aria-hidden="true">
+    <img class="lg-bg__img" src="bg.webp" alt="" />
+    <div class="lg-bg__scrim"></div>
+  </div>
+  <section class="lg-card lg-glass card" data-lg-refract>
+    <h1 style="margin:0 0 8px;font-size:22px">IIFE smoke</h1>
+    <p style="margin:0;opacity:.8">Loaded via plain script tag.</p>
+    <button type="button" class="lg-btn lg-glass" style="margin-top:12px">Button</button>
+  </section>
+  <script src="../dist/liquid-glass.iife.js"></script>
+  <script>
+    (function () {
+      const g = window.LiquidGlass;
+      if (!g || typeof g.createLiquidGlass !== "function") throw new Error("LiquidGlass global missing");
+      if (typeof g.injectStyles !== "function" || typeof g.css !== "string" || !g.css.includes(".lg-glass")) {
+        throw new Error("stylesheet exports missing");
+      }
+      g.injectStyles(document);
+      window.__lgSmoke = g.createLiquidGlass({ maps: "../maps/", cursor: true });
+    })();
+  </script>
+</body>
+</html>

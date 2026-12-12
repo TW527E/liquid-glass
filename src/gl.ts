@@ -23,12 +23,12 @@
 // moves and wakes on scroll, resize, animations, theme changes and the drift's next step.
 
 import { BAND, CHROMA, CURVATURE, EDGE, IOR, LIGHT_ANGLE, SATURATE, SPECULAR, SPECULAR_WIDTH, STRENGTH } from "./optics";
-import { CLS, cssAnimation, EVT, root } from "./env";
+import { cssAnimation, EVT, root } from "./env";
 
 /** Highest canvas resolution multiplier. */
 const MAX_DPR = 2;
 /** On phones, the rim fades back in this long after scrolling stops (ms). */
-const SCROLL_IDLE = 140;
+export const SCROLL_IDLE = 140;
 /** Frames in a row with nothing to draw before the loop goes to sleep. */
 const QUIET_FRAMES = 3;
 /** While asleep, look once in a while anyway, for changes no event announces (ms). */
@@ -49,7 +49,7 @@ const MAX_CARDS = 64;
 const LIGHT_X = Math.cos((LIGHT_ANGLE * Math.PI) / 180);
 const LIGHT_Y = Math.sin((LIGHT_ANGLE * Math.PI) / 180);
 
-function fitBudget(w: number, h: number, maxDim: number, maxPixels: number): [number, number, number] {
+export function fitBudget(w: number, h: number, maxDim: number, maxPixels: number): [number, number, number] {
   let scale = 1;
   if (w > maxDim || h > maxDim) scale = Math.max(scale, w / maxDim, h / maxDim);
   if ((w / scale) * (h / scale) > maxPixels) scale = Math.max(scale, Math.sqrt((w * h) / maxPixels));
@@ -193,7 +193,7 @@ void main() {
 `;
 
 /** The background prepared once per image and shared by every card. */
-interface Source {
+export interface Source {
   key: string;
   sharp: HTMLCanvasElement;
   /** Per blur radius: blurred, saturated image. The frost layer uses the URL, the rim the canvas. */
@@ -223,12 +223,13 @@ interface Scene {
   source: Source | null;
 }
 
-const probe = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+let probe: CanvasRenderingContext2D | null;
 const colors = new Map<string, RGBA>();
 /** Any CSS colour → RGBA in 0–1. */
-function parseColor(css: string): RGBA {
+export function parseColor(css: string): RGBA {
   let hit = colors.get(css);
   if (hit) return hit;
+  probe ??= document.createElement("canvas").getContext("2d", { willReadFrequently: true });
   hit = [0, 0, 0, 0];
   if (probe) {
     probe.clearRect(0, 0, 1, 1);
@@ -260,6 +261,7 @@ function compile(gl: WebGLRenderingContext, frag: string) {
     gl.compileShader(shader);
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? "shader");
     gl.attachShader(program, shader);
+    gl.deleteShader(shader);
   }
   gl.bindAttribLocation(program, 0, "aPos");
   gl.linkProgram(program);
@@ -276,15 +278,22 @@ function fullscreen(gl: WebGLRenderingContext) {
 }
 
 function texture(gl: WebGLRenderingContext, src: TexImageSource | null, w = 0, h = 0) {
-  const tex = gl.createTexture()!;
+  const tex = gl.createTexture();
+  if (!tex) throw new Error("Texture allocation failed");
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  if (src) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
-  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-  return tex;
+  try {
+    if (src) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    if (gl.getError() !== gl.NO_ERROR) throw new Error("Texture upload failed");
+    return tex;
+  } catch (error) {
+    gl.deleteTexture(tex);
+    throw error;
+  }
 }
 
 export type BakeResult = { ok: true; canvas: HTMLCanvasElement } | { ok: false; reason: "tainted" | "unavailable" };
@@ -314,17 +323,21 @@ function releaseBaker() {
   clearTimeout(bakerIdleTimer);
   bakerIdleTimer = 0;
   if (!baker) return;
-  baker.gl.getExtension("WEBGL_lose_context")?.loseContext();
+  if (baker.gl !== shared?.gl) baker.gl.getExtension("WEBGL_lose_context")?.loseContext();
   baker = null;
+}
+
+export function releaseIdleBaker() {
+  if (!shared) releaseBaker();
 }
 
 function getBaker(): BakerState | null {
   clearTimeout(bakerIdleTimer);
-  bakerIdleTimer = window.setTimeout(releaseBaker, 2000);
+  if (!shared) bakerIdleTimer = window.setTimeout(releaseBaker, 2000);
   if (baker && !baker.gl.isContextLost()) return baker;
   baker = null;
-  const canvas = document.createElement("canvas");
-  const gl = canvas.getContext("webgl", { alpha: false, antialias: false });
+  const canvas = shared?.canvas ?? document.createElement("canvas");
+  const gl = shared?.gl ?? canvas.getContext("webgl", { alpha: false, antialias: false });
   if (!gl) return null;
   try {
     const program = compile(gl, GAUSS);
@@ -354,7 +367,7 @@ function getBaker(): BakerState | null {
     };
     return baker;
   } catch {
-    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    if (gl !== shared?.gl) gl.getExtension("WEBGL_lose_context")?.loseContext();
     return null;
   }
 }
@@ -412,9 +425,21 @@ function bake(small: HTMLCanvasElement, sigma: number): BakeResult {
     return { ok: true, canvas: out };
   } catch (e) {
     const isSecurity = e instanceof DOMException && e.name === "SecurityError";
-    if (!isSecurity) releaseBaker();
+    if (!isSecurity && gl !== shared?.gl) releaseBaker();
     return { ok: false, reason: isSecurity ? "tainted" : "unavailable" };
   }
+}
+
+/** The host wallpaper is already projected into viewport coordinates. */
+export function bakeWallpaper(sharp: HTMLCanvasElement, blur: number, width: number): BakeResult {
+  const sigma = blur * sharp.width / width;
+  const factor = Math.max(1, sigma / 3);
+  const [w, h, extra] = fitBudget(sharp.width / factor, sharp.height / factor, MAX_FROST_DIM, MAX_FROST_PIXELS);
+  const small = document.createElement("canvas");
+  small.width = w;
+  small.height = h;
+  small.getContext("2d")!.drawImage(sharp, 0, 0, w, h);
+  return bake(small, Math.max(0.1, sigma / (factor * extra)));
 }
 
 /** Internal frost baker that distinguishes SecurityError (taint) from transient WebGL unavailability. */
@@ -459,30 +484,66 @@ function matrixOf(value: string): [number, number, number, number, number, numbe
 }
 
 /** The shared context: draws one card at a time and hands back the canvas to copy from. */
-class Renderer {
+type BindFailure = "image-unavailable" | "image-security" | "context-lost" | "webgl-unavailable";
+
+type Client = (lost: boolean) => void;
+let shared: Renderer | null = null;
+
+export function acquireRenderer(client: Client): Renderer | null {
+  if (!shared) {
+    releaseBaker();
+    const renderer = new Renderer();
+    if (!renderer.gl) return null;
+    shared = renderer;
+  }
+  shared.clients.add(client);
+  return shared;
+}
+
+export function releaseRenderer(client: Client) {
+  if (!shared?.clients.delete(client) || shared.clients.size) return;
+  releaseBaker();
+  shared.destroy();
+  shared = null;
+}
+
+export function releaseSource(source: Source) {
+  shared?.forget(source);
+}
+
+export class Renderer {
+  readonly clients = new Set<Client>();
   readonly canvas = document.createElement("canvas");
   gl: WebGLRenderingContext | null;
   private program: WebGLProgram | null = null;
   private loc = new Map<string, WebGLUniformLocation | null>();
-  private sharp: WebGLTexture | null = null;
-  private sharpKey = "";
-  private blurs = new Map<string, WebGLTexture>();
+  private textures = new Map<Source, { sharp: WebGLTexture; blurs: Map<number, WebGLTexture> }>();
   maxTex = MAX_CANVAS_DIM;
   lost = false;
 
-  constructor(onLost: () => void, onRestored: () => void) {
-    this.gl = this.canvas.getContext("webgl", { antialias: false });
-    this.canvas.addEventListener("webglcontextlost", (e) => {
-      e.preventDefault();
-      this.lost = true;
-      onLost();
-    });
-    this.canvas.addEventListener("webglcontextrestored", () => {
-      this.lost = false;
-      this.reset();
-      onRestored();
-    });
+  private onLost = (event: Event) => {
+    event.preventDefault();
+    this.lost = true;
+    releaseBaker();
+    for (const client of this.clients) client(true);
+  };
+  private onRestored = () => {
     this.reset();
+    this.lost = false;
+    for (const client of this.clients) client(false);
+  };
+
+  constructor() {
+    this.gl = this.canvas.getContext("webgl", { antialias: false });
+    if (!this.gl) return;
+    try {
+      this.reset();
+    } catch {
+      this.destroy();
+      return;
+    }
+    this.canvas.addEventListener("webglcontextlost", this.onLost);
+    this.canvas.addEventListener("webglcontextrestored", this.onRestored);
   }
 
   private reset() {
@@ -492,24 +553,19 @@ class Renderer {
     this.program = compile(gl, RIM);
     fullscreen(gl);
     this.loc.clear();
-    this.sharp = null;
-    this.sharpKey = "";
-    this.blurs.clear();
+    this.textures.clear();
     // Upload constant uniforms once per context instead of per card per frame
     gl.useProgram(this.program);
     gl.uniform1i(this.u("uSharp"), 0);
     gl.uniform1i(this.u("uBlur"), 1);
-    gl.uniform1f(this.u("uBand"), BAND);
-    gl.uniform1f(this.u("uStrength"), STRENGTH);
     gl.uniform1f(this.u("uChroma"), CHROMA);
     gl.uniform1f(this.u("uEdge"), EDGE);
-    gl.uniform1f(this.u("uSpec"), SPECULAR);
     gl.uniform2f(this.u("uLight"), LIGHT_X, LIGHT_Y);
     gl.clearColor(0, 0, 0, 0);
   }
 
   /** Upload per-frame scene uniforms once before drawing all cards in the frame. */
-  beginFrame(scene: Scene) {
+  beginFrame(scene: Pick<Scene, "u" | "v" | "page" | "scrim">) {
     const gl = this.gl;
     if (!gl || !this.program) return;
     gl.useProgram(this.program);
@@ -525,37 +581,41 @@ class Renderer {
   }
 
   /** Bind the textures for this background and blur radius, uploading them the first time. */
-  bind(source: Source | null, blurPx: number): "ok" | "none" | "tainted" {
-    const gl = this.gl!;
-    if (!source) return "none";
-    const frost = source.frost.get(blurPx);
-    if (!frost) return "none";
+  bind(source: Source | null, blurPx: number): "ok" | BindFailure {
+    const gl = this.gl;
+    if (!gl) return "webgl-unavailable";
+    if (this.lost || gl.isContextLost()) return "context-lost";
+    const frost = source?.frost.get(blurPx);
+    if (!source || !frost) return "image-unavailable";
     try {
-      if (this.sharpKey !== source.key) {
-        if (this.sharp) gl.deleteTexture(this.sharp);
-        for (const tex of this.blurs.values()) gl.deleteTexture(tex);
-        this.blurs.clear();
-        this.sharp = texture(gl, source.sharp);
-        this.sharpKey = source.key;
+      let set = this.textures.get(source);
+      if (!set) {
+        set = { sharp: texture(gl, source.sharp), blurs: new Map() };
+        this.textures.set(source, set);
       }
-      let blur = this.blurs.get(`${blurPx}`);
+      let blur = set.blurs.get(blurPx);
       if (!blur) {
         blur = texture(gl, frost.canvas);
-        this.blurs.set(`${blurPx}`, blur);
+        set.blurs.set(blurPx, blur);
       }
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.sharp);
+      gl.bindTexture(gl.TEXTURE_2D, set.sharp);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, blur);
       return "ok";
-    } catch {
-      if (this.sharp) gl.deleteTexture(this.sharp);
-      for (const tex of this.blurs.values()) gl.deleteTexture(tex);
-      this.sharp = null;
-      this.sharpKey = "";
-      this.blurs.clear();
-      return "tainted";
+    } catch (error) {
+      this.forget(source);
+      if (error instanceof DOMException && error.name === "SecurityError") return "image-security";
+      return gl.isContextLost() ? "context-lost" : "webgl-unavailable";
     }
+  }
+
+  forget(source: Source) {
+    const set = this.textures.get(source);
+    if (!set) return;
+    this.gl?.deleteTexture(set.sharp);
+    for (const tex of set.blurs.values()) this.gl?.deleteTexture(tex);
+    this.textures.delete(source);
   }
 
   /** Make room for w × h; grows only, so cards of different sizes do not reallocate every frame. */
@@ -569,11 +629,33 @@ class Renderer {
     }
   }
 
-  use() {
-    this.gl!.useProgram(this.program);
+  copy(ctx: CanvasRenderingContext2D, rect: DOMRect, cw: number, ch: number, radius: number,
+       scale: number, x: number, y: number, alpha: number, opaque: boolean, compact = false, highlight = true) {
+    const gl = this.gl!;
+    const { width: w, height: h } = ctx.canvas;
+    this.fit(w, h);
+    gl.viewport(0, 0, w, h);
+    gl.uniform2f(this.u("uCanvas"), w, h);
+    gl.uniform1f(this.u("uDpr"), scale);
+    gl.uniform2f(this.u("uOffset"), x, y);
+    gl.uniform2f(this.u("uSize"), cw, ch);
+    gl.uniform1f(this.u("uRadius"), radius);
+    gl.uniform2f(this.u("uOrigin"), rect.left, rect.top);
+    gl.uniform1f(this.u("uImgAlpha"), alpha);
+    gl.uniform1f(this.u("uOpaque"), opaque ? 1 : 0);
+    const edge = Math.min(cw, ch);
+    gl.uniform1f(this.u("uBand"), compact ? Math.min(8, edge * 0.12) : BAND);
+    gl.uniform1f(this.u("uStrength"), compact ? Math.min(6, edge * 0.05) : STRENGTH);
+    gl.uniform1f(this.u("uSpec"), highlight ? SPECULAR : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // The viewport sits at the bottom-left of the shared canvas, which is its lowest rows as an image.
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(this.canvas, 0, this.canvas.height - h, w, h, 0, 0, w, h);
   }
 
   destroy() {
+    this.canvas.removeEventListener("webglcontextlost", this.onLost);
+    this.canvas.removeEventListener("webglcontextrestored", this.onRestored);
     this.gl?.getExtension("WEBGL_lose_context")?.loseContext();
     this.gl = null;
   }
@@ -693,15 +775,11 @@ class Pane {
     const url = source.frost.get(blurPx)?.url;
     if (!url) return false;
     if (this.frostImg.getAttribute("src") !== url) {
-      this.frostImg.addEventListener(
-        "load",
-        () => {
-          this.resync();
-          this.invalidate();
-          this.onChange();
-        },
-        { once: true },
-      );
+      this.frostImg.onload = () => {
+        this.resync();
+        this.invalidate();
+        this.onChange();
+      };
       this.frostImg.src = url;
     }
     return this.frostImg.complete && this.frostImg.naturalWidth > 0;
@@ -823,7 +901,7 @@ class Pane {
     dpr: number,
     blurPx: number,
     radius: number,
-    onTainted: () => void,
+    onBind: (card: HTMLElement, reason?: BindFailure) => void,
   ): boolean {
     if (r.lost || !r.gl) return false;
     const { rect, cw, ch } = m;
@@ -838,8 +916,9 @@ class Pane {
     const scale = cw ? fullW / cw : dpr;
     // Only the rows near the viewport (in the card's own, unscaled layout coordinates)
     const ky = rect.height ? ch / rect.height : 1;
-    const from = Math.max(0, (-rect.top - vh * OVERDRAW) * ky);
-    const to = Math.min(ch, (vh * (1 + OVERDRAW) - rect.top) * ky);
+    const margin = ch > 2 * vh ? 0 : vh * OVERDRAW;
+    const from = Math.max(0, (-rect.top - margin) * ky);
+    const to = Math.min(ch, (vh + margin - rect.top) * ky);
     const y0 = Math.max(0, Math.floor(from * scale));
     const y1 = Math.min(fullH, Math.ceil(to * scale));
     const w = fullW;
@@ -865,17 +944,12 @@ class Pane {
       this.box.style.clipPath = `inset(0 round ${radius}px)`;
     }
     const bindState = r.bind(scene.source, blurPx);
-    if (bindState === "tainted") {
+    if (bindState !== "ok") {
       this.lose();
-      onTainted();
+      onBind(this.card, bindState);
       return false;
     }
-    // Blur variant exceeded budget: fall back to CSS frosted glass
-    if (scene.source && !scene.source.frost.has(blurPx)) {
-      this.lose();
-      return false;
-    }
-    const bound = bindState === "ok";
+    if (!this.card.hasAttribute("data-refract-ready")) onBind(this.card);
     this.card.dataset.refractReady = "";
     // Line the frost up with the background, in this same frame as the rim. While the card is
     // scaled (an entrance animation), or if the composited frost layer would exceed the memory
@@ -900,32 +974,7 @@ class Pane {
     this.canvas.style.height = fullH ? `${(h / fullH) * 100}%` : "0";
     if (!w || !h) return true;
 
-    const gl = r.gl;
-    r.fit(w, h);
-    if (!bound) {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-    }
-    gl.viewport(0, 0, w, h);
-    gl.uniform2f(r.u("uCanvas"), w, h);
-    gl.uniform1f(r.u("uDpr"), scale);
-    gl.uniform2f(r.u("uOffset"), 0, y0);
-    // Shape from the layout size, position from the screen (entrance animations scale)
-    gl.uniform2f(r.u("uSize"), cw, ch);
-    gl.uniform1f(r.u("uRadius"), radius);
-    gl.uniform2f(r.u("uOrigin"), rect.left, rect.top);
-    gl.uniform1f(r.u("uImgAlpha"), bound ? scene.imgAlpha : 0);
-    gl.uniform1f(r.u("uOpaque"), opaque ? 1 : 0);
-    gl.enable(gl.SCISSOR_TEST);
-    gl.scissor(0, 0, w, h);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    // The viewport sits at the bottom-left of the shared canvas, which is its lowest rows as an image
-    this.ctx.clearRect(0, 0, w, h);
-    this.ctx.drawImage(r.canvas, 0, r.canvas.height - h, w, h, 0, 0, w, h);
+    r.copy(this.ctx, rect, cw, ch, radius, scale, 0, y0, scene.imgAlpha, opaque);
     return true;
   }
 
@@ -945,6 +994,7 @@ class Pane {
 
   destroy() {
     this.drift?.cancel();
+    this.frostImg.onload = null;
     this.box.remove();
     this.card.removeAttribute("data-lg-far");
     delete this.card.dataset.refractReady;
@@ -971,14 +1021,15 @@ export interface GlassGl {
 
 export interface GlOptions {
   /** Fade the rim out while scrolling instead of redrawing every frame (default false). */
-  fadeOnScroll?: boolean;
+  fadeOnScroll(): boolean;
+  failure(card: HTMLElement, reason?: BindFailure): void;
 }
 
 export function initGlass(
   bg: Background,
   targets: Set<HTMLElement>,
   wanted: { readonly matches: boolean },
-  options: GlOptions = {},
+  options: GlOptions,
 ): GlassGl {
   const { img, root: bgRoot, scrim: scrimEl } = bg;
   const imgStyle = getComputedStyle(img);
@@ -992,6 +1043,7 @@ export function initGlass(
   let destroyed = false;
 
   const revokeSource = () => {
+    if (source) releaseSource(source);
     for (const f of source?.frost.values() ?? []) if (f.url) URL.revokeObjectURL(f.url);
     source = null;
   };
@@ -1144,10 +1196,10 @@ export function initGlass(
   let scrolling = 0;
   const hideRim = (ms: number) => {
     clearTimeout(scrolling);
-    root.classList.add(CLS.scrolling);
+    for (const pane of panes.values()) pane.box.dataset.lgMoving = "";
     scrolling = window.setTimeout(() => {
       scrolling = 0;
-      root.classList.remove(CLS.scrolling);
+      for (const pane of panes.values()) delete pane.box.dataset.lgMoving;
       wake();
     }, ms);
   };
@@ -1157,8 +1209,11 @@ export function initGlass(
     if (destroyed || !renderer || renderer.lost) return false;
     const scene = readScene();
     if (!scene) return false;
-    if (!scene.source && taintedKey) {
-      for (const pane of panes.values()) pane.lose();
+    if (!scene.source) {
+      for (const pane of panes.values()) {
+        pane.lose();
+        if (taintedKey) options.failure(pane.card, "image-security");
+      }
       return false;
     }
     // Phase 1: batch all layout reads across every card before writing any styles
@@ -1171,15 +1226,20 @@ export function initGlass(
     // Phase 2: upload shared per-frame uniforms once, then draw all cards
     renderer.beginFrame(scene);
     let drew = false;
-    const onTainted = () => {
+    const onBind = (card: HTMLElement, reason?: BindFailure) => {
+      if (reason !== "image-security") return options.failure(card, reason);
       if (scene.source) taintedKey = scene.source.key;
       revokeSource();
-      for (const pane of panes.values()) pane.lose();
+      for (const pane of panes.values()) {
+        pane.lose();
+        options.failure(pane.card, "image-security");
+      }
     };
     for (const [card, pane, m] of batch) {
       // While faded out there is nothing to draw (except cards WebGL still draws whole)
       if (!scrolling || pane.opaque) {
-        drew = pane.draw(renderer, scene, m, vh, dpr, blurOf.get(card) ?? 0, radiusOf.get(card) ?? 0, onTainted) || drew;
+        drew = pane.draw(renderer, scene, m, vh, dpr, blurOf.get(card) ?? 0, radiusOf.get(card) ?? 0, onBind) || drew;
+        if (!source && taintedKey) break;
       } else {
         pane.follow(scene, m);
       }
@@ -1233,12 +1293,13 @@ export function initGlass(
   }
 
   const onScroll = () => {
-    if (options.fadeOnScroll || root.classList.contains(CLS.fadeRim)) hideRim(SCROLL_IDLE);
+    if (!wanted.matches || !panes.size) return;
+    if (options.fadeOnScroll()) hideRim(SCROLL_IDLE);
     wake();
   };
   const onShift = () => {
     if (destroyed || !wanted.matches || !panes.size) return;
-    if (options.fadeOnScroll || root.classList.contains(CLS.fadeRim)) hideRim(SCROLL_IDLE);
+    if (options.fadeOnScroll()) hideRim(SCROLL_IDLE);
     else drawAll();
   };
   const onBackground = () => {
@@ -1252,7 +1313,7 @@ export function initGlass(
   };
   const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
-  window.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener("scroll", onScroll, { passive: true, capture: true });
   window.addEventListener("resize", wake, { passive: true });
   // The overscroll bounce moved the page: redraw now rather than a frame late; phones and
   // struggling desktops fade out as for a scroll
@@ -1274,12 +1335,13 @@ export function initGlass(
   });
   document.addEventListener(EVT.background, onBackground);
 
-  const lost = () => {
-    for (const pane of panes.values()) pane.lose();
-  };
-  const restored = () => {
-    for (const pane of panes.values()) pane.invalidate();
-    wake();
+  const contextChange = (lost: boolean) => {
+    for (const pane of panes.values()) {
+      if (lost) pane.lose();
+      else pane.invalidate();
+      options.failure(pane.card, lost ? "context-lost" : undefined);
+    }
+    if (!lost) wake();
   };
 
   const attach = (card: HTMLElement) => {
@@ -1298,9 +1360,18 @@ export function initGlass(
 
   const apply = () => {
     if (destroyed) return;
+    if (!wanted.matches || !options.fadeOnScroll()) {
+      clearTimeout(scrolling);
+      scrolling = 0;
+      for (const pane of panes.values()) delete pane.box.dataset.lgMoving;
+    }
     if (wanted.matches) {
-      renderer ??= new Renderer(lost, restored);
-      if (!renderer.gl) return;
+      if (!targets.size) return;
+      renderer ??= acquireRenderer(contextChange);
+      if (!renderer) {
+        for (const card of targets) options.failure(card, "webgl-unavailable");
+        return;
+      }
       for (const card of targets) attach(card);
       wake();
     } else {
@@ -1310,7 +1381,8 @@ export function initGlass(
       blurOf.clear();
       radiusOf.clear();
       blursDirty = true;
-      renderer?.destroy();
+      revokeSource();
+      releaseRenderer(contextChange);
       renderer = null;
       cancelAnimationFrame(raf);
       raf = 0;
@@ -1325,14 +1397,16 @@ export function initGlass(
       if (destroyed) return;
       targets.add(card);
       blursDirty = true;
-      if (wanted.matches && renderer?.gl) {
-        attach(card);
-        wake();
-      }
+      if (wanted.matches) apply();
     },
     remove(card) {
       targets.delete(card);
       detach(card);
+      if (!targets.size) {
+        revokeSource();
+        releaseRenderer(contextChange);
+        renderer = null;
+      }
     },
     invalidate() {
       if (destroyed) return;
@@ -1344,7 +1418,7 @@ export function initGlass(
     destroy() {
       if (destroyed) return;
       destroyed = true;
-      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", wake);
       window.removeEventListener(EVT.shift, onShift);
       for (const type of animEvents) document.removeEventListener(type, wake, { capture: true });
@@ -1355,7 +1429,6 @@ export function initGlass(
       observer.disconnect();
       clearTimeout(scrolling);
       scrolling = 0;
-      root.classList.remove(CLS.scrolling);
       cancelAnimationFrame(raf);
       raf = 0;
       clearTimeout(poll);
@@ -1366,9 +1439,8 @@ export function initGlass(
       blurOf.clear();
       radiusOf.clear();
       revokeSource();
-      renderer?.destroy();
+      releaseRenderer(contextChange);
       renderer = null;
-      releaseBaker();
     },
   };
 }

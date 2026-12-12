@@ -38,22 +38,26 @@ export function isFirefox(): boolean {
   return /\bFirefox\//.test(navigator.userAgent);
 }
 
+// Probe once per page. Constructing a group of panels should not allocate a context per panel.
+let gpu: boolean | null | undefined;
+
 /**
  * Whether the browser draws with a real GPU: false when WebGL only exists in software
  * (SwiftShader, llvmpipe, a blocked driver). null when WebGL is off entirely, so it cannot tell.
  */
 export function hardwareGpu(): boolean | null {
+  if (gpu !== undefined) return gpu;
   try {
     const canvas = document.createElement("canvas");
     const any = canvas.getContext("webgl");
-    if (!any) return null;
+    if (!any) return gpu = null;
     any.getExtension("WEBGL_lose_context")?.loseContext();
     const gl = document.createElement("canvas").getContext("webgl", { failIfMajorPerformanceCaveat: true });
-    if (!gl) return false;
+    if (!gl) return gpu = false;
     const info = gl.getExtension("WEBGL_debug_renderer_info");
     const renderer = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
     gl.getExtension("WEBGL_lose_context")?.loseContext();
-    return !/swiftshader|llvmpipe|softpipe|software|basic render|microsoft basic/i.test(renderer);
+    return gpu = !/swiftshader|llvmpipe|softpipe|software|basic render|microsoft basic/i.test(renderer);
   } catch {
     return null;
   }
@@ -61,6 +65,7 @@ export function hardwareGpu(): boolean | null {
 
 /** Whether this device can create a WebGL context at all. */
 export function glSupported(): boolean {
+  if (gpu !== undefined) return gpu !== null;
   try {
     const canvas = document.createElement("canvas");
     const gl = canvas.getContext("webgl");

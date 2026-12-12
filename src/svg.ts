@@ -201,6 +201,7 @@ export function initSvg(
   const teardownCard = (card: HTMLElement) => {
     const entry = entries.get(card);
     entry?.filter?.remove();
+    if (defs && !defs.childElementCount) defs.remove();
     entry?.mirror?.svg.parentElement?.remove();
     card.style.removeProperty("--lg-refract");
     entries.delete(card);
