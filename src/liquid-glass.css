@@ -636,6 +636,11 @@ html.lg-cursor-hidden [data-lg-cursor="native"] * {
     0 1px 6px rgb(0 0 0 / 0.22);
 }
 
+/* Replace the native pointer immediately. Only fade on the way out. */
+.lg-cursor--native-hidden.is-visible {
+  transition-property: background-color, box-shadow;
+}
+
 .lg-cursor--native-hidden.is-pressed:not(.is-snapped):not(.is-text) {
   background: var(--lg-pointer-beam);
 }

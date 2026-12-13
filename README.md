@@ -205,7 +205,7 @@ Hosts with shadow roots and their own target rules (v0.2.0):
 - `handle.setEnabled(on)` / `handle.enabled`. The cursor never starts on coarse pointers, respects `prefers-reduced-motion`, turns off under `forced-colors: active`, and follows these media queries live.
 - The ring stays above `showModal()` dialogs and popovers opened after it, and repicks when inner scrollers scroll.
 
-Safety when `hideNative: true`: the OS cursor is only hidden while a fine mouse pointer is active and `prefers-reduced-motion` is off; touch input, window blur, reduced-motion changes, native controls, or `destroy()` immediately restore the OS cursor. Wrapped multi-line inline links are automatically skipped rather than boxed.
+With `hideNative: true`, the OS cursor hides only while the replacement pointer is visible. Idle fade, typing, touch input, window blur, page hiding, reduced motion, native controls and `destroy()` restore the OS cursor. After switching back to the window the next mouse move restores the magnetic pointer. Wrapped multi-line inline links are automatically skipped rather than boxed.
 
 ## Standard Components & Non-Standard Design Contract
 
@@ -299,7 +299,9 @@ pnpm dev     # local demo server (vite --config vite.config.ts demo)
 # demos: index, compare, surfaces (two groups, tiers, wallpaper fit/position/dim, 12000px timeline, onState log),
 # roots (open/closed shadow roots, sticky, nested scroller, modal), surfaces-check (assertions),
 # compositor (wallpaper + configurable surfaces on the compositor: 12000px timeline, sticky, fixed, rail, translated,
-# nested, local, shadow roots, dialog, popover; ?engine=gl forces WebGL), cursor-shadow-modal, iife-smoke. They import ../dist, so run `pnpm build` and serve the repo root.
+# nested, local, shadow roots, dialog, popover; ?engine=gl forces WebGL), cursor-shadow-modal,
+# cursor-check (assertions with a fine pointer and motion enabled), iife-smoke.
+# They import ../dist, so run `pnpm build` and serve the repo root.
 pnpm maps    # regenerate pre-baked SVG displacement maps in maps/
 ```
 
