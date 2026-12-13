@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Liquid Glass · Cursor checks</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../dist/liquid-glass.css">
+</head>
+<body>
+  <output>Checking cursor…</output>
+  <dialog>Share</dialog>
+  <div popover>Menu</div>
+  <script type="module">
+    import { initCursor } from "../dist/liquid-glass.js";
+    const output = document.querySelector("output");
+    const dialog = document.querySelector("dialog");
+    const menu = document.querySelector("[popover]");
+    const cursor = initCursor({ hideNative: true, idleHideMs: 150, textBeam: false });
+    const frame = () => new Promise(requestAnimationFrame);
+    const move = () => {
+      window.dispatchEvent(new PointerEvent("pointermove", { pointerType: "mouse", clientX: 30, clientY: 180 }));
+      return frame();
+    };
+    function check(custom, step) {
+      const ring = document.querySelector(".lg-cursor");
+      const hidden = document.documentElement.classList.contains("lg-cursor-hidden");
+      if (hidden !== custom || (hidden && !(ring?.offsetWidth && getComputedStyle(ring).opacity > 0))) {
+        output.textContent = "Failed · " + step;
+        throw new Error(output.textContent);
+      }
+    }
+    try {
+      if (!cursor.enabled) throw new Error("Use a fine pointer with motion enabled");
+      await move();
+      check(true, "first move");
+      dialog.showModal();
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+      check(false, "focus without movement");
+      await move();
+      check(true, "move in dialog");
+      dialog.close();
+      await frame();
+      check(true, "dialog closed");
+      menu.showPopover();
+      await frame();
+      check(true, "menu opened");
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      menu.hidePopover();
+      await frame();
+      check(false, "keyboard dismissal");
+      await move();
+      check(true, "move after Escape");
+      await new Promise(resolve => setTimeout(resolve, 250));
+      check(false, "idle");
+      await move();
+      document.querySelector(".lg-cursor").hidePopover();
+      check(false, "ring closed");
+      await move();
+      check(true, "ring reopened");
+      document.querySelector(".lg-cursor").remove();
+      await frame();
+      check(false, "ring removed");
+      await move();
+      check(true, "ring remounted");
+      output.textContent = "Passed";
+    } finally {
+      cursor.destroy();
+      check(false, "destroy");
+    }
+  </script>
+</body>
+</html>

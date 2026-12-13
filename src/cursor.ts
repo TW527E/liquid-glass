@@ -196,63 +196,10 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
   const topLayer = typeof ring.showPopover === "function";
   if (topLayer) ring.setAttribute("popover", "manual");
 
-  let overlayTop: Element | null = null;
   let snapRectOverride: DOMRectReadOnly | null = null;
-
-  const activeModalDialog = (hit: Element | null): HTMLDialogElement | null =>
-    hit?.closest("dialog[open]") ?? document.querySelector("dialog[open]");
-
-  const currentTopLayer = (hit: Element | null): Element | null =>
-    hit?.closest("[popover]:popover-open") ?? document.querySelector("[popover]:popover-open");
-
-  const raiseTopLayer = (hit: Element | null) => {
-    if (!topLayer) return;
-    if (!ring.isConnected) document.body.append(ring);
-    const layer = currentTopLayer(hit);
-    const reopen =
-      !ring.matches(":popover-open") || overlayTop !== layer || (layer !== null && (visible || idleHidden));
-    if (reopen) {
-      if (ring.matches(":popover-open")) ring.hidePopover();
-      ring.showPopover();
-    }
-    overlayTop = layer;
-  };
-
-  let topLayerRaf = 0;
-  const scheduleRaiseTopLayer = (hit: Element | null) => {
-    cancelAnimationFrame(topLayerRaf);
-    topLayerRaf = requestAnimationFrame(() => {
-      topLayerRaf = 0;
-      if (!visible && !idleHidden) return;
-      raiseTopLayer(hit);
-      repick();
-    });
-  };
-
-  const ensureRingMounted = () => {
-    mountRing(null);
-  };
-
-  const mountRing = (hit: Element | null) => {
-    const dialog = activeModalDialog(hit);
-    if (dialog) {
-      if (topLayer && ring.matches(":popover-open")) ring.hidePopover();
-      if (ring.parentElement !== dialog) dialog.append(ring);
-      overlayTop = dialog;
-      return;
-    }
-    if (topLayer) {
-      if (ring.parentElement !== document.body) document.body.append(ring);
-      raiseTopLayer(hit);
-      return;
-    }
-    const dest = document.body;
-    if (ring.parentElement !== dest) dest.append(ring);
-  };
 
   let destroyed = false;
   let visible = false;
-  let idleHidden = false;
   let overNative = false;
   let px = -100;
   let py = -100;
@@ -281,31 +228,24 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
   let drawn = false;
   const radii = new WeakMap<HTMLElement, number>();
 
-  const enabled = () => !destroyed && userEnabled && fine.matches && !reduce.matches && !forcedColors.matches;
+  const enabled = () => !destroyed && userEnabled && !document.hidden && fine.matches && !reduce.matches && !forcedColors.matches;
 
   const syncNativeHide = () => {
-    const hasLiveRing = (ring.isConnected || (topLayer && ring.matches(":popover-open"))) && (visible || idleHidden);
-    const shouldHide = enabled() && hideNative && hasLiveRing && !overNative;
+    const shouldHide = enabled() && hideNative && visible && !overNative && ring.isConnected &&
+      (!topLayer || ring.matches(":popover-open")) &&
+      (ring.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) ?? ring.getClientRects().length > 0);
     root.classList.toggle(CLS.cursorHidden, shouldHide);
   };
 
-  const showRing = () => {
-    if (!enabled() || overNative) return;
-    ensureRingMounted();
-    idleHidden = false;
-    if (!visible) {
-      visible = true;
-      ring.classList.add("is-visible");
-    }
-    syncNativeHide();
+  const onRingToggle = (e: ToggleEvent) => {
+    if (e.newState === "closed") root.classList.remove(CLS.cursorHidden);
   };
 
-  const hideRing = (keepNativeHidden = false) => {
+  const hideRing = (fade = false) => {
     visible = false;
-    idleHidden = keepNativeHidden && (ring.isConnected || (topLayer && ring.matches(":popover-open")));
     ring.classList.remove("is-visible");
-    if (!keepNativeHidden && topLayer && ring.matches(":popover-open")) ring.hidePopover();
     syncNativeHide();
+    if (!fade && topLayer && ring.matches(":popover-open")) ring.hidePopover();
   };
 
   const clearPendingWork = () => {
@@ -327,6 +267,28 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       idleTimer = 0;
       if (!target && !down) hideRing(true);
     }, idleHideMs);
+  };
+
+  const showRing = (hit: Element | null, raise = false) => {
+    const open = topLayer && ring.matches(":popover-open");
+    if (visible && ring.isConnected && (!topLayer || open) && !raise) return;
+    // A closed [popover] stays display:none even inside an open dialog. Keep it in
+    // the body's top layer so closing a dialog cannot hide or remove the cursor.
+    const host = topLayer
+      ? document.body
+      : hit?.closest("dialog[open]") ?? document.querySelector("dialog[open]") ?? document.body;
+    if (ring.parentElement !== host) {
+      host.append(ring);
+      if (topLayer) topLayerObserver.observe(host, { childList: true });
+    }
+    if (topLayer) {
+      if (open) ring.hidePopover();
+      ring.showPopover();
+    }
+    visible = true;
+    ring.classList.add("is-visible");
+    syncNativeHide();
+    resetIdleTimer();
   };
 
   const finishReturn = (el: HTMLElement) => {
@@ -441,7 +403,6 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       const el = pendingPickTarget;
       pendingPickTarget = null;
       pick(el);
-      if (!overNative) showRing();
     }
     const g = goal();
     let moving = false;
@@ -578,7 +539,6 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
   };
 
   const pick = (el: Element | null) => {
-    mountRing(el);
     applyRingTone(el);
     const nativeHit = el?.closest(NATIVE_CONTROLS);
     if (nativeHit) {
@@ -588,14 +548,12 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
         beam = null;
         releaseTarget();
         ring.classList.remove("is-text");
-        hideRing(false);
+        hideRing();
       }
       return;
     }
-    if (overNative) {
-      overNative = false;
-      showRing();
-    }
+    overNative = false;
+    showRing(el);
 
     // Check explicit data-lg-cursor="beam" or ignored elements
     let hit = el?.closest<HTMLElement>(selector) ?? null;
@@ -727,7 +685,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       // Touch or pen input: cancel any queued mouse frame and restore native behavior immediately
       clearPendingWork();
       releaseTarget();
-      hideRing(false);
+      hideRing();
       return;
     }
     const firstShow = !visible || !ring.isConnected;
@@ -736,6 +694,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     if (firstShow) {
       cur.x = px;
       cur.y = py;
+      drawn = false;
     }
     let pickTarget = hitAtPoint(px, py);
     if (!pickTarget) {
@@ -796,16 +755,14 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     overNative = false;
     ring.classList.remove("is-pressed", "is-text");
     releaseTarget();
-    hideRing(false);
+    hideRing();
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (!hideNative || !visible) return;
+    if (!hideNative || (!visible && !hasPendingPick)) return;
     if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
-    // Authentic iPadOS behavior: fade out pointer while typing
+    clearPendingWork();
     hideRing(true);
-    clearTimeout(idleTimer);
-    idleTimer = 0;
   };
 
   const onMediaChange = () => {
@@ -816,14 +773,21 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     }
   };
 
-  const onTopLayerChange = () => {
-    scheduleRaiseTopLayer(hitAtPoint(px, py));
+  const onTopLayerChange = (event?: Event) => {
+    // Raising our own manual popover also fires toggle.
+    if (event?.target === ring || !visible || !enabled()) return;
+    showRing(hitAtPoint(px, py), true);
+    repick();
   };
 
   const scrollOpts = { passive: true, capture: true } as const;
   const scrollBound = new Set<EventTarget>();
-  const observerOpts: MutationObserverInit = { attributes: true, attributeFilter: ["open", "popover"], subtree: true };
-  const topLayerObserver = new MutationObserver(onTopLayerChange);
+  const observerOpts: MutationObserverInit = { attributes: true, attributeFilter: ["open"], subtree: true };
+  const topLayerObserver = new MutationObserver(changes => {
+    // Removing an open popover from the DOM skips beforetoggle.
+    if (visible && !ring.isConnected) return onLeaveOrBlur();
+    if (changes.some(change => change.type === "attributes")) onTopLayerChange();
+  });
 
   const bindScroll = (target: EventTarget) => {
     if (scrollBound.has(target)) return;
@@ -838,6 +802,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
   const bindRoot = (root: Document | ShadowRoot) => {
     if (root instanceof ShadowRoot) {
       bindScroll(root);
+      root.addEventListener("toggle", onTopLayerChange, true);
       topLayerObserver.observe(root, observerOpts);
     } else {
       bindScroll(root);
@@ -848,6 +813,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
   const unbindRoot = (root: Document | ShadowRoot) => {
     if (root instanceof ShadowRoot) {
       unbindScroll(root);
+      root.removeEventListener("toggle", onTopLayerChange, true);
     } else {
       unbindScroll(root);
       unbindScroll(root.documentElement);
@@ -858,6 +824,8 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
   topLayerObserver.observe(document.documentElement, observerOpts);
   for (const r of extraRoots) bindRoot(r);
   document.addEventListener("toggle", onTopLayerChange, { capture: true });
+  ring.addEventListener("beforetoggle", onRingToggle);
+  document.addEventListener("visibilitychange", onLeaveOrBlur);
 
   window.addEventListener("pointermove", onPointerMove, { passive: true, capture: true });
   window.addEventListener("pointerdown", onPointerDown, { passive: true, capture: true });
@@ -921,8 +889,6 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       destroyed = true;
       if (activeCursor === handle) activeCursor = null;
       clearPendingWork();
-      cancelAnimationFrame(topLayerRaf);
-      topLayerRaf = 0;
       releaseTarget(true);
       for (const el of [...returning.keys()]) {
         const rec = returning.get(el)!;
@@ -932,7 +898,6 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
         el.style.transition = rec.saved.transition;
         returning.delete(el);
       }
-      idleHidden = false;
       visible = false;
       root.classList.remove(CLS.cursorHidden);
       if (topLayer && ring.matches(":popover-open")) ring.hidePopover();
@@ -947,7 +912,10 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       }
       scrollBound.clear();
       topLayerObserver.disconnect();
+      for (const r of extraRoots) unbindRoot(r);
       document.removeEventListener("toggle", onTopLayerChange, { capture: true });
+      ring.removeEventListener("beforetoggle", onRingToggle);
+      document.removeEventListener("visibilitychange", onLeaveOrBlur);
       window.removeEventListener("resize", repick);
       window.removeEventListener(EVT.shift, repick);
       window.removeEventListener("blur", onLeaveOrBlur);
