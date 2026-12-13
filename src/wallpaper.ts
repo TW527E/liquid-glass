@@ -84,6 +84,7 @@ function project(img: HTMLImageElement, options: BackgroundOptions, tint: string
 
 interface Projection extends Source {
   users: number;
+  url?: Promise<string>;
 }
 
 // Do not let a non-CORS image reuse a readable texture for the same URL.
@@ -123,7 +124,7 @@ export class Wallpaper {
     if (projection && projection === source && this.used.has(projection)) this.next.add(projection);
   }
 
-  sample(blur: number, tint: string, vw: number, vh: number) {
+  sample(blur: number | undefined, tint: string, vw: number, vh: number) {
     const { img, options } = this;
     if (!img.complete || !img.naturalWidth || !img.naturalHeight) return "image-unavailable";
     const src = img.currentSrc || img.src;
@@ -148,6 +149,17 @@ export class Wallpaper {
       }
       if (!this.used.has(source) && !this.next.has(source)) source.users++;
       this.next.add(source);
+      if (blur === undefined) {
+        // A single viewport image serves both compositor layers and all blur radii.
+        // toBlob also enforces the same origin-clean check as a WebGL texture upload.
+        if (!source.url) {
+          let resolve!: (url: string) => void;
+          const url = new Promise<string>(done => { resolve = done; });
+          source.sharp.toBlob(blob => resolve(blob ? URL.createObjectURL(blob) : ""));
+          source.url = url;
+        }
+        return source;
+      }
       if (!source.frost.has(blur)) {
         const result = bakeWallpaper(source.sharp, blur, vw);
         if (!result.ok) {
@@ -164,7 +176,11 @@ export class Wallpaper {
       }
       return source;
     } catch (error) {
-      return error instanceof DOMException && error.name === "SecurityError" ? "image-security" : "image-unavailable";
+      if (error instanceof DOMException && error.name === "SecurityError") {
+        this.blocked = src;
+        return "image-security";
+      }
+      return "image-unavailable";
     }
   }
 
@@ -172,6 +188,7 @@ export class Wallpaper {
     for (const source of this.used) {
       if (this.next.has(source) || --source.users > 0) continue;
       releaseSource(source);
+      source.url?.then(url => { if (url) URL.revokeObjectURL(url); });
       this.pool.delete(source.key);
     }
     this.used = this.next;

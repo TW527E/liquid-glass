@@ -31,7 +31,19 @@
     try {
       glass.add(card, {local:true});
       const state = states.at(-1);
-      if (state.renderer === "gl") {
+      if (state.renderer === "composite") {
+        check(!state.fade && !state.reason && !card.querySelector("canvas"), "compositor keeps its rim");
+        glass.setTier("move");
+        check(states.length === 1, "move does not hide compositor rims");
+        const pane = card.querySelector(".lg-cg__layer").parentElement;
+        check(pane.offsetHeight < innerHeight + 200, "bounded timeline");
+        glass.resetPerformance();
+        check(store.get("test").level === 0, "reset");
+        glass.setTier("lite");
+        check(states.at(-1).reason === "manual-lite" && !pane.isConnected, "lite teardown");
+        glass.setTier("full");
+        check(states.at(-1).renderer === "composite", "restore compositor");
+      } else if (state.renderer === "gl") {
         check(state.reason === "performance-move" && state.fade, "restore move tier");
         const canvas = card.querySelector("canvas");
         check(canvas.height <= Math.ceil(innerHeight * devicePixelRatio), "visible rows only");
@@ -62,7 +74,7 @@
         check(!card.style.position && !card.style.isolation, "restore host styles");
         glass.add(card, {local:true});
       }
-      output.textContent = "Passed · " + state.renderer + " · " + state.reason;
+      output.textContent = ["Passed", state.renderer, state.reason].filter(Boolean).join(" · ");
     } finally {
       glass.destroy();
       check(!card.hasAttribute("data-lg-surface") && !card.childElementCount, "destroy");

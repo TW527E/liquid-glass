@@ -296,7 +296,7 @@ function texture(gl: WebGLRenderingContext, src: TexImageSource | null, w = 0, h
   }
 }
 
-export type BakeResult = { ok: true; canvas: HTMLCanvasElement } | { ok: false; reason: "tainted" | "unavailable" };
+export type BakeResult = { ok: true; canvas: HTMLCanvasElement; transparent?: boolean } | { ok: false; reason: "tainted" | "unavailable" };
 
 /** Reusable offscreen WebGL context for GAUSS blurs; auto-releases after 2s idle so it holds 0 contexts at rest. */
 interface BakerState {
@@ -325,10 +325,6 @@ function releaseBaker() {
   if (!baker) return;
   if (baker.gl !== shared?.gl) baker.gl.getExtension("WEBGL_lose_context")?.loseContext();
   baker = null;
-}
-
-export function releaseIdleBaker() {
-  if (!shared) releaseBaker();
 }
 
 function getBaker(): BakerState | null {
@@ -442,8 +438,59 @@ export function bakeWallpaper(sharp: HTMLCanvasElement, blur: number, width: num
   return bake(small, Math.max(0.1, sigma / (factor * extra)));
 }
 
+// Match the two clamped passes of GAUSS on the small image without opening a GL
+// context for compositor cards. Only runs once per background and blur radius.
+function compositeFrost(canvas: HTMLCanvasElement, sigma: number): BakeResult {
+  const { width: w, height: h } = canvas;
+  const ctx = canvas.getContext("2d")!;
+  const pixels = ctx.getImageData(0, 0, w, h);
+  let transparent = false;
+  const data = pixels.data;
+  const tmp = new Uint8ClampedArray(data.length);
+  const radius = Math.floor(sigma * 3);
+  const weights = Array.from({ length: 2 * radius + 1 }, (_, i) => Math.exp(-((i - radius) ** 2) / (2 * sigma * sigma)));
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  for (let i = 0; i < data.length; i += 4) {
+    const x = (i / 4) % w;
+    let r = 0, g = 0, b = 0, a = 0;
+    for (let k = -radius; k <= radius; k++) {
+      const j = i + 4 * Math.max(-x, Math.min(w - 1 - x, k));
+      // Blur premultiplied colours so transparent pixels do not bleed black.
+      const weight = weights[k + radius] * (data[j + 3] / 255);
+      a += weight;
+      r += data[j] * weight;
+      g += data[j + 1] * weight;
+      b += data[j + 2] * weight;
+    }
+    tmp[i] = r / total;
+    tmp[i + 1] = g / total;
+    tmp[i + 2] = b / total;
+    tmp[i + 3] = a * 255 / total;
+  }
+  for (let y = 0; y < h; y++) for (let i = y * w * 4; i < (y + 1) * w * 4; i += 4) {
+    let r = 0, g = 0, b = 0, a = 0;
+    for (let k = -radius; k <= radius; k++) {
+      const j = i + 4 * w * Math.max(-y, Math.min(h - 1 - y, k));
+      const weight = weights[k + radius];
+      r += tmp[j] * weight;
+      g += tmp[j + 1] * weight;
+      b += tmp[j + 2] * weight;
+      a += tmp[j + 3] * weight;
+    }
+    const lum = 0.213 * r + 0.715 * g + 0.072 * b;
+    const divisor = a / 255 || 1;
+    data[i] = (lum + (r - lum) * SATURATE) / divisor;
+    data[i + 1] = (lum + (g - lum) * SATURATE) / divisor;
+    data[i + 2] = (lum + (b - lum) * SATURATE) / divisor;
+    data[i + 3] = a / total;
+    if (data[i + 3] !== 255) transparent = true;
+  }
+  ctx.putImageData(pixels, 0, 0);
+  return { ok: true, canvas, transparent };
+}
+
 /** Internal frost baker that distinguishes SecurityError (taint) from transient WebGL unavailability. */
-export function bakeFrostChecked(img: HTMLImageElement, blur: number): BakeResult {
+export function bakeFrostChecked(img: HTMLImageElement, blur: number, composite = false): BakeResult {
   if (!img.naturalWidth || !img.naturalHeight || !img.offsetWidth || !img.offsetHeight) {
     return { ok: false, reason: "unavailable" };
   }
@@ -459,7 +506,8 @@ export function bakeFrostChecked(img: HTMLImageElement, blur: number): BakeResul
     small.width = sw;
     small.height = sh;
     small.getContext("2d")!.drawImage(img, 0, 0, sw, sh);
-    return bake(small, Math.max(sigmaImg / (f * extra), 0.5));
+    const sigma = Math.max(sigmaImg / (f * extra), 0.5);
+    return composite ? compositeFrost(small, sigma) : bake(small, sigma);
   } catch (e) {
     const isSecurity = e instanceof DOMException && e.name === "SecurityError";
     return { ok: false, reason: isSecurity ? "tainted" : "unavailable" };

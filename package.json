@@ -1,6 +1,6 @@
 {
   "name": "@tw527e/liquid-glass",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Liquid glass cards over a background image: WebGL edge refraction with SVG and CSS fallbacks.",
   "type": "module",
   "license": "MIT",

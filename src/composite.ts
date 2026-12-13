@@ -1,6 +1,5 @@
 // Compositor glass: refraction that the browser's compositor keeps in place while the page
-// scrolls, with no script running. The preferred path where it works (Chromium); gl.ts covers
-// the rest and the cards this path cannot take.
+// scrolls. A viewport crop bounds long cards. gl.ts covers the cards this path cannot take.
 //
 // Each card holds two copies of the background, pre-blurred (frost) and sharp, laid out at the
 // background's size and position. A scroll-driven animation (ScrollTimeline) moves them against
@@ -17,17 +16,16 @@
 // a static image added on top (plus-lighter). Map, mask and highlight are drawn once per card
 // size. Same optics as the WebGL rim shader (see optics.ts), so both paths look alike.
 
-import { bakeFrostChecked, releaseIdleBaker, type Background } from "./gl";
+import { bakeFrostChecked, type Background } from "./gl";
 import { applyImagePolicy } from "./background";
 import { EVT, syncDrift } from "./env";
+import type { Reason } from "./surfaces";
 import { currentShift } from "./overscroll";
 import { BAND, CHROMA, CURVATURE, EDGE, IOR, LIGHT_ANGLE, SATURATE, SPECULAR, SPECULAR_WIDTH, STRENGTH } from "./optics";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-/** Cards taller than this many viewports go to WebGL: a filter covers the whole card. */
-const MAX_VIEWPORTS = 2;
 const MAX_DPR = 2;
-/** Resource budgets; exceeding them falls back to CSS frosted glass. */
+/** Limits on each displacement texture before handing the pane to WebGL. */
 const MAX_CARD_DIM = 4096;
 const MAX_CARD_PIXELS = 4_000_000;
 /** Total physical pixel budget across all active compositor panes. */
@@ -44,26 +42,15 @@ export function compositeSupported(): boolean {
   return typeof ScrollTimelineCtor === "function" && CSS.supports("mix-blend-mode", "plus-lighter");
 }
 
-/**
- * Whether a card can use this path: it must scroll with the document (or stay fixed), and not be
- * too tall. Sticky cards and cards in their own scroller move in ways one timeline cannot follow.
- */
-export function compositeFits(card: HTMLElement): boolean {
-  if (card.offsetHeight > window.innerHeight * MAX_VIEWPORTS || card.offsetWidth > 2048) return false;
-  for (let el: Element | null = card; el && el !== document.body; el = el.parentElement) {
-    const style = getComputedStyle(el);
-    if (style.position === "sticky") return false;
-    if (style.position === "fixed") return true;
-    if (el !== card && /(auto|scroll|hidden)/.test(style.overflowY) && el.scrollHeight > el.clientHeight + 1) return false;
-  }
-  return true;
-}
-
-function isFixed(card: HTMLElement) {
-  for (let el: Element | null = card; el && el !== document.body; el = el.parentElement) {
-    if (getComputedStyle(el).position === "fixed") return true;
-  }
-  return false;
+// Keep a full band beyond both viewport edges. The moving crop never exposes a false
+// top or bottom rim, and a growing timeline reuses the same displacement textures.
+export function compositeWindow(rect: DOMRectReadOnly, radius: number) {
+  const margin = Math.ceil(Math.max(radius, BAND, STRENGTH * (1 + CHROMA))) + 1;
+  const w = Math.min(rect.width, innerWidth + 2 * margin);
+  const h = Math.min(rect.height, innerHeight + 2 * margin);
+  const x = Math.max(0, Math.min(rect.width - w, -margin - rect.left));
+  const y = Math.max(0, Math.min(rect.height - h, -margin - rect.top));
+  return { w, h, x, y, margin };
 }
 
 function el<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number>) {
@@ -72,21 +59,13 @@ function el<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, 
   return node;
 }
 
-let defs: SVGSVGElement | null = null;
 let seq = 0;
-function ensureDefs(): SVGSVGElement {
-  if (defs?.isConnected) return defs;
-  defs = el("svg", { width: 0, height: 0, "aria-hidden": "true", focusable: "false" });
-  defs.classList.add("lg-defs");
-  document.body.append(defs);
-  return defs;
-}
 
 /**
  * The filter for one copy of width w; the element it applies to is 2w wide, with the map in
  * the right half. The sharp copy is saturated first, as CSS saturate(180%).
  */
-function buildFilter(w: number, saturate: boolean): SVGFilterElement {
+function buildFilter(w: number, saturate: boolean, strength: number): SVGFilterElement {
   // The region is the element's own box. WebKit misplaces a userSpaceOnUse region on HTML
   // elements (it drew a fraction of it); offsets and scales stay in px, which it gets right.
   const filter = el("filter", {
@@ -106,9 +85,8 @@ function buildFilter(w: number, saturate: boolean): SVGFilterElement {
   }
   // The frost is blurred: its dispersion cannot be seen, so one pass at the middle (green) shift
   if (!saturate) {
-    const scale = STRENGTH * 2 * (1 + CHROMA * 0.5);
+    const scale = strength * 2 * (1 + CHROMA * 0.5);
     filter.append(el("feDisplacementMap", { in: src, in2: "map", scale, xChannelSelector: "R", yChannelSelector: "G" }));
-    ensureDefs().append(filter);
     return filter;
   }
   // The rim shader samples at (edge normal × bend × STRENGTH) × (1, 1.15, 1.3) for R, G, B
@@ -118,13 +96,12 @@ function buildFilter(w: number, saturate: boolean): SVGFilterElement {
     "0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0",
   ];
   for (let i = 0; i < 3; i++) {
-    const scale = STRENGTH * 2 * (1 + CHROMA * i * 0.5);
+    const scale = strength * 2 * (1 + CHROMA * i * 0.5);
     filter.append(el("feDisplacementMap", { in: src, in2: "map", scale, xChannelSelector: "R", yChannelSelector: "G", result: `d${i}` }));
     filter.append(el("feColorMatrix", { in: `d${i}`, type: "matrix", values: keep[i], result: `c${i}` }));
   }
   filter.append(el("feComposite", { in: "c0", in2: "c1", operator: "arithmetic", k1: 0, k2: 1, k3: 1, k4: 0, result: "rg" }));
   filter.append(el("feComposite", { in: "rg", in2: "c2", operator: "arithmetic", k1: 0, k2: 1, k3: 1, k4: 0 }));
-  ensureDefs().append(filter);
   return filter;
 }
 
@@ -173,7 +150,7 @@ interface Statics {
  * bands do not overlap (exact same math as per-pixel SDF, bit-identical output across all sizes)
  * and encodes the 3 PNGs in parallel with clean partial-failure recovery.
  */
-async function paintStatics(w: number, h: number, radius: number, dpr: number): Promise<Statics | null> {
+async function paintStatics(w: number, h: number, radius: number, dpr: number, bandWidth: number): Promise<Statics | null> {
   const W = Math.max(1, Math.round(w * dpr));
   const H = Math.max(1, Math.round(h * dpr));
   const map = new ImageData(W, H);
@@ -189,9 +166,9 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number): 
   const innerW = halfW - radius;
   const innerH = halfH - radius;
   const invDpr = 1 / dpr;
-  const band = Math.min(Math.ceil((BAND + 1) * dpr), Math.ceil(Math.max(W, H) * 0.5));
-  const cornerMargin = Math.ceil((Math.max(radius, BAND) + 1) * dpr);
-  const invBand = 1 / BAND;
+  const band = Math.min(Math.ceil((bandWidth + 1) * dpr), Math.ceil(Math.max(W, H) * 0.5));
+  const cornerMargin = Math.ceil((Math.max(radius, bandWidth) + 1) * dpr);
+  const invBand = 1 / bandWidth;
   const invSpecW = 1 / SPECULAR_WIDTH;
   const invSpecGlow = 1 / (SPECULAR_WIDTH * 5);
 
@@ -222,7 +199,7 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number): 
     const outside = ox > 0 || oy > 0 ? Math.sqrt(ox * ox + oy * oy) : 0;
     const m = qx > qy ? qx : qy;
     const depth = -(outside + (m < 0 ? m : 0) - radius);
-    if (depth >= BAND) return;
+    if (depth >= bandWidth) return;
     let nx = 0;
     let ny = 0;
     if (outside > 0) {
@@ -275,7 +252,7 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number): 
         const y = (py + 0.5) * invDpr - halfH;
         const ay = y < 0 ? -y : y;
         const depth = halfH - ay;
-        if (depth < BAND) {
+        if (depth < bandWidth) {
           const ny = y < 0 ? -1 : 1;
           const [mv, mkv, sv] = computePixel(depth, 0, ny);
           map32.fill(mv, rowOff + midXStart, rowOff + midXEnd);
@@ -304,7 +281,7 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number): 
           const lSpec = new Uint32Array(leftBand);
           for (let px = 0; px < leftBand; px++) {
             const depth = (px + 0.5) * invDpr;
-            if (depth >= BAND) continue;
+            if (depth >= bandWidth) continue;
             const [mv, mkv, sv] = computePixel(depth, -1, 0);
             lMap[px] = mv;
             lMask[px] = mkv;
@@ -316,7 +293,7 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number): 
           for (let j = 0; j < rightLen; j++) {
             const px = rightStart + j;
             const depth = w - (px + 0.5) * invDpr;
-            if (depth >= BAND) continue;
+            if (depth >= bandWidth) continue;
             const [mv, mkv, sv] = computePixel(depth, 1, 0);
             rMap[j] = mv;
             rMask[j] = mkv;
@@ -369,10 +346,11 @@ interface Layer {
   track: HTMLElement;
   img: HTMLImageElement;
   map: HTMLImageElement;
-  filter?: SVGFilterElement;
+  view: HTMLElement;
 }
 
 interface Pane {
+  defs: SVGSVGElement;
   card: HTMLElement;
   box: HTMLElement;
   frost: Layer;
@@ -382,11 +360,146 @@ interface Pane {
   key: string;
   staticsKey?: string;
   anims: Animation[];
-  animScroll: number;
-  fixed: boolean;
+  radius: number;
   alive: boolean;
-  overBudget: boolean;
-  pixels: number;
+}
+
+function overflowing(node: Element, style: CSSStyleDeclaration, vertical: boolean) {
+  const overflow = vertical ? style.overflowY : style.overflowX;
+  if (overflow === "visible" || overflow === "clip") return false;
+  return vertical ? node.scrollHeight > node.clientHeight : node.scrollWidth > node.clientWidth;
+}
+
+// A sticky box travels with its scroll source, pauses at its inset, then travels
+// again at the bottom of its containing block. Measure the constraints at layout.
+function stickyRange(sticky: HTMLElement, source: Element, scroll: number): [number, number] {
+  const style = getComputedStyle(sticky);
+  const inset = parseFloat(style.top);
+  const parent = sticky.parentElement;
+  if (!parent || !Number.isFinite(inset)) return [0, 0];
+  const root = source === document.documentElement;
+  const start = inset + (root ? 0 : source.getBoundingClientRect().top + source.clientTop);
+  const bounds = sticky.getBoundingClientRect();
+  let normal = bounds.top;
+  if (scroll && normal <= start + 1) {
+    // offsetTop includes the sticky correction, even on a restored mid-page load.
+    const value = sticky.style.top;
+    const priority = sticky.style.getPropertyPriority("top");
+    sticky.style.setProperty("top", "auto", "important");
+    normal = sticky.getBoundingClientRect().top;
+    sticky.style.setProperty("top", value, priority);
+  }
+  const bottom = parent === source ? start - inset + source.scrollHeight - scroll
+    : parent.getBoundingClientRect().top + parent.clientTop + parent.clientHeight;
+  const first = normal + scroll - start;
+  const last = bottom + scroll - start - bounds.height - parseFloat(style.marginBottom) -
+    parseFloat(getComputedStyle(parent).paddingBottom);
+  return [first, Math.max(first, last)];
+}
+
+// The pane and both copies use the same scroll timeline. Between the two real
+// edges of a long column, the viewport crop stays still and only content moves.
+export function placeComposite(pane: Pane, layer: HTMLElement, rect: DOMRectReadOnly, box: DOMRectReadOnly,
+  crop: ReturnType<typeof compositeWindow>, left: number, top: number) {
+  const { card, frost, sharp } = pane;
+  const local = layer.parentElement === card;
+  const legacy = layer === pane.box;
+  const { w, h, x, y, margin } = crop;
+  const tracks = [frost.track, sharp.track];
+  const own = getComputedStyle(card);
+  const selfX = local && overflowing(card, own, false);
+  const selfY = local && overflowing(card, own, true);
+  const sources: { node: Element; vertical: boolean; sticky?: HTMLElement }[] = [];
+  let fixed = false;
+  let sticky: HTMLElement | undefined;
+  let inverse = legacy || !local || selfX || selfY || w !== rect.width || h !== rect.height;
+  for (let node: Element | null = card; node && node !== document.documentElement;) {
+    const style = getComputedStyle(node);
+    if (style.transform !== "none" || style.translate !== "none" || style.scale !== "none" ||
+        style.rotate !== "none" || style.willChange.includes("transform")) inverse = true;
+    if (node !== card && node !== document.body) {
+      if (overflowing(node, style, false)) sources.push({ node, vertical: false });
+      if (overflowing(node, style, true)) sources.push({ node, vertical: true, sticky });
+      if (style.overflowY !== "visible" && style.overflowY !== "clip") sticky = undefined;
+    }
+    if (style.position === "fixed") {
+      fixed = true;
+      break;
+    }
+    if (style.position === "sticky" && node instanceof HTMLElement) sticky = node;
+    const tree = node.getRootNode();
+    node = node.assignedSlot ?? node.parentElement ?? (tree instanceof ShadowRoot ? tree.host : null);
+  }
+  if (!fixed) {
+    const node = document.documentElement;
+    if (node.scrollHeight > node.clientHeight) sources.push({ node, vertical: true, sticky });
+    if (node.scrollWidth > node.clientWidth) sources.push({ node, vertical: false });
+  }
+  // Reserve the scrollbar gutter before reading the timeline range. Even a
+  // temporary horizontal scrollbar changes the vertical scroll distance.
+  const clipX = local && own.overflowX !== "visible" && own.overflowX !== "clip";
+  const clipY = local && own.overflowY !== "visible" && own.overflowY !== "clip";
+  const dx = clipX ? Math.max(0, left + x) : left + x;
+  const dy = clipY ? Math.max(0, top + y) : top + y;
+  const width = clipX ? Math.min(w, card.clientWidth - dx) : w;
+  const height = clipY ? Math.min(h, card.clientHeight - dy) : h;
+  layer.style.left = `${dx}px`;
+  layer.style.top = `${dy}px`;
+  layer.style.width = `${width}px`;
+  layer.style.height = `${height}px`;
+  if (!legacy) {
+    pane.box.style.left = `${left + x - dx}px`;
+    pane.box.style.top = `${top + y - dy}px`;
+  }
+  const shift = legacy && !fixed;
+  const bgX = box.left - rect.left - x;
+  const bgY = box.top - rect.top - y;
+  for (const track of tracks) {
+    track.style.width = inverse ? `${box.width}px` : "auto";
+    track.style.height = inverse ? `${box.height}px` : "auto";
+    track.style.translate = !inverse ? "none" : shift
+      ? `${bgX}px calc(${bgY + currentShift()}px - var(--lg-shift, 0px))` : `${bgX}px ${bgY}px`;
+  }
+  for (const anim of pane.anims) anim.cancel();
+  pane.anims = [];
+  if (!inverse) return false;
+
+  const animated = new Set<HTMLElement>();
+  function drive(node: Element, vertical: boolean, self: boolean, sticky?: HTMLElement) {
+    const max = vertical ? node.scrollHeight - node.clientHeight : node.scrollWidth - node.clientWidth;
+    if (max <= 0) return;
+    const now = vertical ? node.scrollTop : node.scrollLeft;
+    const [first, last] = sticky ? stickyRange(sticky, node, now) : [0, 0];
+    const progress = (s: number) => s - Math.max(0, Math.min(last, s) - first);
+    const extent = vertical ? rect.height - h : rect.width - w;
+    const start = (vertical ? rect.top : rect.left) + progress(now) + margin;
+    const unstick = (s: number) => s <= first ? s : s + last - first;
+    const stops = [0, max];
+    if (first < last) stops.push(first, last);
+    if (extent) stops.push(unstick(start), unstick(start + extent));
+    const offsets = [...new Set(stops)].filter(s => s >= 0 && s <= max).sort((a, b) => a - b);
+    const timeline = new ScrollTimelineCtor!({ source: node, axis: vertical ? "y" : "x" });
+    const move = (target: HTMLElement, distance: (s: number) => number) => {
+      const values = offsets.map(distance);
+      if (values.every(v => v === 0)) return;
+      const frames = offsets.map((s, i) => ({
+        offset: s / max, transform: `translate${vertical ? "Y" : "X"}(${values[i]}px)`,
+      }));
+      // Use additive transforms only when the target follows multiple scroll sources.
+      const composite = animated.has(target) ? "add" : "replace";
+      pane.anims.push(target.animate(frames, { timeline, fill: "both", composite } as KeyframeAnimationOptions));
+      animated.add(target);
+    };
+    if (self) return move(layer, s => s);
+    const delta = (s: number) => progress(s) - progress(now);
+    const windowShift = (s: number) => Math.max(0, Math.min(extent, progress(s) - start)) - (vertical ? y : x);
+    move(layer, s => windowShift(s) - (local ? 0 : delta(s)));
+    for (const track of tracks) move(track, s => delta(s) - windowShift(s));
+  }
+  if (selfX) drive(card, false, true);
+  if (selfY) drive(card, true, true);
+  for (const { node, vertical, sticky } of sources) drive(node, vertical, false, sticky);
+  return true;
 }
 
 function makeLayer(kind: "frost" | "sharp"): Layer {
@@ -409,7 +522,7 @@ function makeLayer(kind: "frost" | "sharp"): Layer {
   map.className = "lg-cg__map";
   map.alt = "";
   wrap.append(view, map);
-  return { wrap, track, img, map };
+  return { wrap, track, img, map, view };
 }
 
 export interface GlassComposite {
@@ -420,15 +533,10 @@ export interface GlassComposite {
   destroy(): void;
 }
 
-export function initComposite(
-  bg: Background,
-  targets: Set<HTMLElement>,
-  wanted: { readonly matches: boolean },
-  failure: (card: HTMLElement, reason: "image-security" | "webgl-unavailable") => void,
-): GlassComposite {
-  const { img: bgImg, root: bgRoot, scrim: bgScrim } = bg;
-  const panes = new Map<HTMLElement, Pane>();
-  const frostUrls = new Map<number, string>();
+export type CompositePool = ReturnType<typeof createCompositePool>;
+
+export function createCompositePool() {
+  const pixels = new Map<Pane, number>();
   interface CachedStatics {
     promise: Promise<Statics | null>;
     value?: Statics;
@@ -438,9 +546,6 @@ export function initComposite(
   }
   // Share computed displacement/mask/specular blobs across same-sized cards (ref-counted)
   const staticsCache = new Map<string, CachedStatics>();
-  let frostFor = "";
-  let frostGen = 0;
-  let taintedFor = "";
   let destroyed = false;
   let totalPixels = 0;
   // Serialize cold paintStatics calls so at most one card allocates transient ImageData buffers at a time
@@ -451,7 +556,7 @@ export function initComposite(
     for (const url of Object.values(statics)) if (url) URL.revokeObjectURL(url);
   };
 
-  const acquireStatics = (key: string, w: number, h: number, radius: number, ratio: number): Promise<Statics | null> => {
+  const acquireStatics = (key: string, w: number, h: number, radius: number, ratio: number, band: number): Promise<Statics | null> => {
     let entry = staticsCache.get(key);
     if (entry && !entry.cancelled) {
       if (entry.revokeTimer !== undefined) {
@@ -473,7 +578,7 @@ export function initComposite(
             resolve(null);
             return;
           }
-          const s = await paintStatics(w, h, radius, ratio);
+          const s = await paintStatics(w, h, radius, ratio, band);
           if (!s || destroyed || local.cancelled || local.refs <= 0) {
             if (s) revokeStatics(s);
             if (staticsCache.get(key) === local) staticsCache.delete(key);
@@ -514,40 +619,112 @@ export function initComposite(
     }
   };
 
-  const clearPaneVisuals = (pane: Pane) => {
+  const clear = (pane: Pane) => {
     for (const anim of pane.anims) anim.cancel();
     pane.anims = [];
-    pane.animScroll = -1;
-    for (const layer of [pane.frost, pane.sharp]) {
-      layer.filter?.remove();
-      layer.filter = undefined;
-      layer.wrap.style.filter = "";
-    }
-    if (pane.staticsKey) {
-      releaseStatics(pane.staticsKey);
-      pane.staticsKey = undefined;
-    }
-    delete pane.card.dataset.refractReady;
-    totalPixels = Math.max(0, totalPixels - pane.pixels);
-    pane.pixels = 0;
+    pane.defs.replaceChildren();
+    releaseStatics(pane.staticsKey);
+    pane.staticsKey = undefined;
+    pane.key = "";
+    totalPixels -= pixels.get(pane) ?? 0;
+    pixels.delete(pane);
   };
 
-  const create = (card: HTMLElement): Pane => {
-    const box = document.createElement("div");
-    box.className = "lg-refract lg-refract--composite";
-    box.setAttribute("aria-hidden", "true");
+  const create = (card: HTMLElement, box: HTMLElement): Pane => {
+    // Fragment URLs resolve in the referencing tree, including closed shadow roots.
+    const defs = el("svg", { width: 0, height: 0, "aria-hidden": "true", focusable: "false" });
+    defs.classList.add("lg-defs");
+    defs.style.cssText = "position:absolute;width:0;height:0;overflow:hidden";
     const frost = makeLayer("frost");
     const sharp = makeLayer("sharp");
     const scrim = document.createElement("div");
     scrim.className = "lg-cg__scrim";
     const spec = document.createElement("div");
     spec.className = "lg-cg__spec";
-    box.append(frost.wrap, sharp.wrap, scrim, spec);
-    if (shown) box.style.setProperty("--lg-shift", `${shown}px`);
-    card.prepend(box);
-    return { card, box, frost, sharp, scrim, spec, key: "", anims: [], animScroll: -1, fixed: false, alive: true, overBudget: false, pixels: 0 };
+    box.append(defs, frost.wrap, sharp.wrap, scrim, spec);
+    return { card, box, defs, frost, sharp, scrim, spec, key: "", anims: [], radius: 0, alive: true };
   };
 
+  const remove = (pane: Pane) => {
+    pane.alive = false;
+    clear(pane);
+    pane.box.remove();
+  };
+
+  const shape = (pane: Pane, w: number, h: number, radius: number, compact: boolean,
+    ready: (ok: boolean) => void): Reason | undefined => {
+    const ratio = dpr();
+    const W = Math.round(w * ratio);
+    const H = Math.round(h * ratio);
+    const area = W * H;
+    const projectedTotal = totalPixels - (pixels.get(pane) ?? 0) + area;
+    if (!W || !H || W > MAX_CARD_DIM || H > MAX_CARD_DIM || area > MAX_CARD_PIXELS) return "composite-unfit";
+    if ((!pixels.has(pane) && pixels.size >= MAX_CARDS) || projectedTotal > MAX_TOTAL_PIXELS) return "composite-budget";
+    const edge = Math.min(w, h);
+    const band = compact ? Math.min(8, edge * 0.12) : BAND;
+    const strength = compact ? Math.min(6, edge * 0.05) : STRENGTH;
+    const key = `${w}x${h}r${radius}@${ratio}b${band}`;
+    if (key === pane.key) return;
+    pane.key = key;
+    totalPixels = projectedTotal;
+    pixels.set(pane, area);
+    acquireStatics(key, w, h, radius, ratio, band).then((statics) => {
+      if (!statics) {
+        if (!destroyed && pane.alive && pane.key === key) ready(false);
+        return;
+      }
+      if (destroyed || !pane.alive || pane.key !== key) {
+        releaseStatics(key, true);
+        return;
+      }
+      const oldKey = pane.staticsKey;
+      pane.staticsKey = key;
+      pane.defs.replaceChildren();
+      for (const layer of [pane.frost, pane.sharp]) {
+        const filter = buildFilter(w, layer === pane.sharp, strength);
+        pane.defs.append(filter);
+        layer.map.src = statics.map;
+        layer.wrap.style.filter = `url(#${filter.id})`;
+      }
+      pane.sharp.wrap.style.maskImage = `url(${statics.mask})`;
+      pane.spec.style.backgroundImage = `url(${statics.spec})`;
+      pane.box.style.clipPath = `inset(0 round ${radius}px)`;
+      ready(true);
+      releaseStatics(oldKey);
+    });
+  };
+
+  return {
+    create, shape, remove,
+    destroy() {
+      destroyed = true;
+      for (const entry of staticsCache.values()) {
+        entry.cancelled = true;
+        if (entry.revokeTimer !== undefined) clearTimeout(entry.revokeTimer);
+        if (entry.value) {
+          revokeStatics(entry.value);
+          entry.value = undefined;
+        }
+      }
+      staticsCache.clear();
+    },
+  };
+}
+
+export function initComposite(
+  bg: Background,
+  targets: Set<HTMLElement>,
+  wanted: { readonly matches: boolean },
+  failure: (card: HTMLElement, reason?: Reason) => void,
+  pool: CompositePool,
+): GlassComposite {
+  const { img: bgImg, root: bgRoot, scrim: bgScrim } = bg;
+  const panes = new Map<HTMLElement, Pane>();
+  const frostUrls = new Map<number, string>();
+  let frostFor = "";
+  let frostGen = 0;
+  let taintedFor = "";
+  let destroyed = false;
   /**
    * Each card's padding box, unrounded and untransformed (from ResizeObserver). offsetWidth is
    * rounded: a filter region a fraction of a pixel short leaves a line along the edge.
@@ -564,120 +741,33 @@ export function initComposite(
     for (const layer of [pane.frost, pane.sharp]) syncDrift(bgImg, layer.img);
   };
 
-  /** Size-dependent work: filters, map, mask, highlight. */
   const shape = (pane: Pane) => {
-    if (destroyed || !pane.alive) return;
     const { w, h } = sizeOf(pane.card);
+    if (!w || !h) return;
     const radius = parseFloat(getComputedStyle(pane.card).borderTopLeftRadius) || 0;
-    const ratio = dpr();
-    const W = Math.round(w * ratio);
-    const H = Math.round(h * ratio);
-    const area = W * H;
-    const projectedTotal = totalPixels - pane.pixels + area;
-    if (!w || !h || W > MAX_CARD_DIM || H > MAX_CARD_DIM || area > MAX_CARD_PIXELS || projectedTotal > MAX_TOTAL_PIXELS) {
-      pane.overBudget = true;
-      pane.key = "";
-      clearPaneVisuals(pane);
-      return;
-    }
-    pane.overBudget = false;
-    const key = `${w}x${h}r${radius}@${ratio}`;
-    if (key === pane.key) return;
-    pane.key = key;
-    totalPixels = projectedTotal;
-    pane.pixels = area;
-    acquireStatics(key, w, h, radius, ratio).then((statics) => {
-      if (!statics) {
-        if (!destroyed && pane.alive && pane.key === key) {
-          pane.key = "";
-          clearPaneVisuals(pane);
-        }
-        return;
-      }
-      if (destroyed || !pane.alive || pane.overBudget || pane.key !== key) {
-        releaseStatics(key, true);
-        return;
-      }
-      const oldKey = pane.staticsKey;
-      pane.staticsKey = key;
-      for (const layer of [pane.frost, pane.sharp]) {
-        layer.filter?.remove();
-        layer.filter = buildFilter(w, layer === pane.sharp);
-        layer.map.src = statics.map;
-        layer.wrap.style.filter = `url(#${layer.filter.id})`;
-      }
-      pane.sharp.wrap.style.setProperty("-webkit-mask-image", `url(${statics.mask})`);
-      pane.sharp.wrap.style.maskImage = `url(${statics.mask})`;
-      pane.spec.style.backgroundImage = `url(${statics.spec})`;
-      // overflow: hidden with a radius does not clip filtered children in WebKit
-      pane.box.style.clipPath = `inset(0 round ${radius}px)`;
+    pane.radius = radius;
+    const crop = compositeWindow(new DOMRect(0, 0, w, h), radius);
+    const reason = pool.shape(pane, crop.w, crop.h, radius, false, ok => {
+      if (!ok) return failure(pane.card, "composite-unfit");
       if (!taintedFor || taintedFor !== frostFor) pane.card.dataset.refractReady = "";
-      // The layer was display: none until now, so its drift only starts now: line it up
       requestAnimationFrame(() => {
         if (!destroyed && pane.alive) syncPane(pane);
       });
-      if (oldKey) releaseStatics(oldKey);
     });
+    if (reason) failure(pane.card, reason);
   };
 
-  /** Where the copies sit: the background's box relative to the card, minus the scroll. */
-  let timeline: Timeline | null = null;
-  let maxScroll = -1;
-  const applyPlace = (pane: Pane, box: DOMRect, rect: DOMRect, fixed: boolean, scrollY: number, shift: number) => {
-    const fixedChanged = pane.fixed !== fixed;
-    pane.fixed = fixed;
-    const x = box.left - rect.left - pane.card.clientLeft;
-    // Fixed cards do not scroll; the rest are placed as at scroll 0, and the timeline adds the scroll
-    const y = fixed
-      ? box.top - rect.top - pane.card.clientTop
-      : box.top - (rect.top + scrollY - shift) - pane.card.clientTop;
-    const needAnim = fixedChanged || pane.animScroll !== maxScroll || (!fixed && !pane.anims.length && !!timeline);
-    if (needAnim) {
-      for (const anim of pane.anims) anim.cancel();
-      pane.anims = [];
-      pane.animScroll = maxScroll;
-    }
-    for (const { track } of [pane.frost, pane.sharp]) {
-      track.style.width = `${box.width}px`;
-      track.style.height = `${box.height}px`;
-      track.style.translate = fixed ? `${x}px ${y}px` : `${x}px calc(${y}px - var(--lg-shift, 0px))`;
-      if (needAnim && !fixed && timeline) {
-        pane.anims.push(
-          track.animate([{ transform: "translateY(0px)" }, { transform: `translateY(${maxScroll}px)` }], {
-            timeline,
-            fill: "both",
-            easing: "linear",
-          } as KeyframeAnimationOptions),
-        );
-      }
-    }
-  };
-
-  const place = (pane: Pane) => {
-    const box = bgRoot.getBoundingClientRect();
-    const rect = pane.card.getBoundingClientRect();
-    const fixed = isFixed(pane.card);
-    applyPlace(pane, box, rect, fixed, window.scrollY, currentShift());
+  const place = (pane: Pane, box = bgRoot.getBoundingClientRect()) => {
+    const { card } = pane;
+    const { w, h } = sizeOf(card);
+    const { left, top } = card.getBoundingClientRect();
+    const rect = new DOMRect(left + card.clientLeft, top + card.clientTop, w, h);
+    placeComposite(pane, pane.box, rect, box, compositeWindow(rect, pane.radius), 0, 0);
   };
 
   const placeAll = () => {
-    // Phase 1: batch all layout reads before any DOM writes (prevents N forced reflows)
-    const max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-    if (max !== maxScroll || !timeline) {
-      maxScroll = max;
-      timeline = ScrollTimelineCtor ? new ScrollTimelineCtor({ source: document.documentElement, axis: "block" }) : null;
-    }
     const box = bgRoot.getBoundingClientRect();
-    const scrollY = window.scrollY;
-    const shift = currentShift();
-    const snaps: [Pane, DOMRect, boolean][] = [];
-    for (const pane of panes.values()) {
-      snaps.push([pane, pane.card.getBoundingClientRect(), isFixed(pane.card)]);
-    }
-    // Phase 2: apply all style & animation writes
-    for (const [pane, rect, fixed] of snaps) {
-      applyPlace(pane, box, rect, fixed, scrollY, shift);
-    }
+    for (const pane of panes.values()) place(pane, box);
   };
 
   /** The copies' images: the background itself and its frost per blur radius. */
@@ -700,16 +790,16 @@ export function initComposite(
     const gen = frostGen;
     const loaded = bgImg.classList.contains("is-loaded");
     for (const pane of panes.values()) {
-      if (pane.overBudget) continue;
       const rawBlur = Math.round(parseFloat(getComputedStyle(pane.card).getPropertyValue("--lg-blur")) || 0);
       const blur = Math.min(Math.max(rawBlur, 0), MAX_BLUR_PX);
       let url = frostUrls.get(blur);
       if (url === undefined) {
         if (frostUrls.size >= MAX_BLUR_VARIANTS) {
           delete pane.card.dataset.refractReady;
+          failure(pane.card, "composite-budget");
           continue;
         }
-        const res = bakeFrostChecked(bgImg, blur);
+        const res = bakeFrostChecked(bgImg, blur, true);
         if (!res.ok) {
           if (res.reason === "tainted") {
             taintedFor = key;
@@ -717,7 +807,7 @@ export function initComposite(
               delete p.card.dataset.refractReady;
               failure(p.card, "image-security");
             }
-          } else failure(pane.card, "webgl-unavailable");
+          } else failure(pane.card, "composite-unfit");
           return;
         }
         frostUrls.set(blur, "");
@@ -727,7 +817,7 @@ export function initComposite(
             frostUrls.set(blur, URL.createObjectURL(blob));
             images();
           },
-          "image/jpeg",
+          res.transparent ? "image/png" : "image/jpeg",
           0.92,
         );
         continue;
@@ -756,7 +846,7 @@ export function initComposite(
 
   const refresh = (pane: Pane) => {
     shape(pane);
-    place(pane);
+    if (pane.alive) place(pane);
   };
 
   // Layout changes move cards: re-place everything (cheap: no drawing). A card's own size also
@@ -834,23 +924,24 @@ export function initComposite(
   bgScrim.addEventListener("transitionrun", scrims);
 
   const attach = (card: HTMLElement) => {
-    if (panes.has(card) || panes.size >= MAX_CARDS) return;
-    const pane = create(card);
+    if (panes.has(card)) return;
+    const box = document.createElement("div");
+    box.className = "lg-refract lg-refract--composite";
+    box.setAttribute("aria-hidden", "true");
+    if (shown) box.style.setProperty("--lg-shift", `${shown}px`);
+    card.prepend(box);
+    const pane = pool.create(card, box);
     panes.set(card, pane);
     resize.observe(card);
   };
   const detach = (card: HTMLElement) => {
     const pane = panes.get(card);
     if (!pane) return;
-    pane.alive = false;
-    pane.key = "";
-    clearPaneVisuals(pane);
+    delete card.dataset.refractReady;
     pane.frost.img.onload = pane.sharp.img.onload = null;
-    pane.box.remove();
-    if (defs && !defs.childElementCount) defs.remove();
+    pool.remove(pane);
     resize.unobserve(card);
     panes.delete(card);
-    if (!panes.size) releaseIdleBaker();
   };
 
   return {
@@ -901,15 +992,6 @@ export function initComposite(
       bgImg.removeEventListener("load", onImgLoad);
       bgScrim.removeEventListener("transitionrun", scrims);
       for (const card of [...panes.keys()]) detach(card);
-      for (const entry of staticsCache.values()) {
-        entry.cancelled = true;
-        if (entry.revokeTimer !== undefined) clearTimeout(entry.revokeTimer);
-        if (entry.value) {
-          revokeStatics(entry.value);
-          entry.value = undefined;
-        }
-      }
-      staticsCache.clear();
       for (const url of frostUrls.values()) if (url) URL.revokeObjectURL(url);
       frostUrls.clear();
       targets.clear();
