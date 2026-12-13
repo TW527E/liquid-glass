@@ -40,13 +40,25 @@ export function isFirefox(): boolean {
 
 // Probe once per page. Constructing a group of panels should not allocate a context per panel.
 let gpu: boolean | null | undefined;
+let adapter: Promise<void> | undefined;
+
+// An adapter can positively identify software without creating a graphics context.
+// No WebGPU adapter is also normal on machines with accelerated CSS and WebGL.
+export function checkAdapter() {
+  if (gpu !== undefined || !navigator.gpu) return;
+  return adapter ??= navigator.gpu.requestAdapter().then(device => {
+    const software = device?.info?.isFallbackAdapter;
+    if (typeof software === "boolean") gpu = !software;
+  }).catch(() => {});
+}
 
 /**
  * Whether the browser draws with a real GPU: false when WebGL only exists in software
  * (SwiftShader, llvmpipe, a blocked driver). null when WebGL is off entirely, so it cannot tell.
  */
-export function hardwareGpu(): boolean | null {
+export function hardwareGpu(probe = true): boolean | null {
   if (gpu !== undefined) return gpu;
+  if (!probe) return null;
   try {
     const canvas = document.createElement("canvas");
     const any = canvas.getContext("webgl");
@@ -89,4 +101,26 @@ export function syncDrift(source: Element | null | undefined, copy: Element) {
   // Same start on the same timeline: identical from then on, even while one is still pending
   if (a.startTime !== null && a.timeline === b.timeline) b.startTime = a.startTime;
   else b.currentTime = a.currentTime;
+}
+
+// A scroll event doesn't cross a shadow boundary, even in the capture phase.
+export function syncScrollRoots(roots: Set<ShadowRoot | Window>, cards: Iterable<HTMLElement>,
+  listen: (root: ShadowRoot | Window, active: boolean) => void) {
+  const needed = new Set<ShadowRoot | Window>();
+  for (const el of cards) {
+    needed.add(window);
+    let tree = el.getRootNode();
+    while (tree instanceof ShadowRoot) {
+      needed.add(tree);
+      tree = tree.host.getRootNode();
+    }
+  }
+  for (const root of roots) if (!needed.has(root)) {
+    listen(root, false);
+    roots.delete(root);
+  }
+  for (const root of needed) if (!roots.has(root)) {
+    listen(root, true);
+    roots.add(root);
+  }
 }

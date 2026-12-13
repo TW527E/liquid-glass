@@ -2,16 +2,15 @@
 //
 // Picks the best path the browser supports:
 // - Chromium and Firefox: compositor glass (composite.ts). Scroll-driven copies and SVG filters, so the
-//   compositor keeps the glass on the background while scrolling and no script runs. Sticky
-//   cards, cards in their own scroller and very tall cards use WebGL instead.
+//   compositor keeps the glass on the background while scrolling.
 // - WebGL (almost everywhere, phones included): gl.ts, with dispersion and the rim highlight.
 // - No WebGL, wide screens: SVG displacement filters (svg.ts), via backdrop-filter in Chromium
 //   or a filtered copy of the background in Safari and Firefox.
 // - No real GPU (software rendering), lite mode, or prefers-reduced-transparency: plain CSS
 //   frosted glass. Refraction drawn on the CPU costs more than it is worth.
 
-import { CLS, glSupported, hardwareGpu, isChromium, isFirefox, root } from "./env";
-import { compositeFits, compositeSupported, initComposite } from "./composite";
+import { checkAdapter, CLS, glSupported, hardwareGpu, isChromium, isFirefox, root } from "./env";
+import { createCompositePool, compositeSupported, initComposite } from "./composite";
 import { initCursor, type CursorHandle, type CursorOptions } from "./cursor";
 import { initGlass, type Background } from "./gl";
 import { initPointerLight } from "./light";
@@ -179,7 +178,6 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
   const cursor = options.cursor ? initCursor(options.cursor === true ? {} : options.cursor) : null;
 
   let tier = options.tier ?? "auto";
-  let explicitTier = options.tier !== undefined;
   let reduced = options.reducedTransparency ?? "respect";
   let destroyed = false;
   let liteTimer = 0;
@@ -193,11 +191,13 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
   let reducing = reduce.matches;
   let contrast = forced.matches;
   const backdrop = CSS.supports("backdrop-filter", "blur(1px)") || CSS.supports("-webkit-backdrop-filter", "blur(1px)");
-  const software = want === "auto" && hardwareGpu() === false;
-  const canGl = !software && want !== "svg" && glSupported();
-  const canComposite = !!bgRoot && canGl && compositeSupported() &&
-    (want === "composite" || (want === "auto" && (isChromium() || isFirefox())));
-  let mode: LiquidGlass["mode"] = wallpaper && canGl ? "gl" : "css";
+  // Neither probing a driver nor preparing frost may open WebGL for a compositor-only page.
+  const canComposite = (want === "composite" || (want === "auto" && (isChromium() || isFirefox()))) && compositeSupported();
+  const pool = canComposite ? createCompositePool() : undefined;
+  const software = (probe: boolean) => want === "auto" && hardwareGpu(probe) === false;
+  const canGl = want !== "svg" && (canComposite || (!software(true) && glSupported()));
+  const primary = canComposite ? "composite" : canGl ? "gl" : "css";
+  let mode: LiquidGlass["mode"] = wallpaper ? primary : "css";
   type Engine = ReturnType<typeof initGlass>;
   const engines: Engine[] = [];
   const addedClasses = new Set<string>();
@@ -225,6 +225,7 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
   const configured = new Map<HTMLElement, SurfaceOptions>();
   const states = new Map<HTMLElement, GlassState>();
   const failures = new Map<HTMLElement, Reason>();
+  const fallback = new WeakMap<HTMLElement, Reason>();
   const emit = (state: GlassState, el: HTMLElement) => {
     const last = states.get(el);
     if (last?.renderer === state.renderer && last.reason === state.reason && last.fade === state.fade) return;
@@ -233,34 +234,37 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     configured.get(el)?.onState?.(state, el);
   };
   const perf = initPerf(options.perf ?? {}, () => tier === "auto",
-    () => explicitTier || !!configured.size || mode === "gl", () => apply(true));
+    () => !!surfaces?.hasGl || [...targets].some(el => el.dataset.lgPath === "gl"), () => apply(true));
   const lite = () => tier === "lite" || (tier === "auto" && (manualLite() || perf.level === 2));
   const move = () => tier === "move" || (tier === "auto" && perf.level === 1);
   const fade = () => move() || (tier === "auto" && !!options.fadeOnScroll);
   const solid = (): Reason | undefined => contrast ? "forced-colors"
     : reducing && reduced === "respect" ? "reduced-transparency"
     : !backdrop ? "backdrop-unavailable" : undefined;
-  const full = { get matches() { return !solid() && !lite(); } };
+  const full = { get matches() { return !solid() && !lite() && !software(false); } };
   function current(path: LiquidGlass["mode"], failure?: Reason): GlassState {
     const reason = solid();
     if (reason) return { renderer: "solid", reason };
     if (lite()) return { renderer: "blur", reason: tier === "lite" || manualLite() ? "manual-lite" : "performance-lite" };
-    if (software) return { renderer: "blur", reason: "software-gpu" };
-    if (failure) return { renderer: "blur", reason: failure };
+    if (software(path === "gl")) return { renderer: "blur", reason: "software-gpu" };
+    if (failure && failure !== "composite-unfit" && failure !== "composite-budget") return { renderer: "blur", reason: failure };
     if (path === "css") return { renderer: "blur", reason: "webgl-unavailable" };
-    const state: GlassState = { renderer: path, fade: move() || (path === "gl" && fade()) };
-    if (move()) state.reason = tier === "move" ? "manual-move" : "performance-move";
+    // The compositor keeps the rim on the wallpaper while moving, without redrawing a canvas.
+    const state: GlassState = { renderer: path, fade: path === "gl" ? fade() : path !== "composite" && move() };
+    if (failure) state.reason = failure;
+    else if (move() && path !== "composite") state.reason = tier === "move" ? "manual-move" : "performance-move";
     return state;
   }
 
   let surfaces: ReturnType<typeof initSurfaces> | undefined;
   const custom = () => surfaces ??= initSurfaces(wallpaper ?? (img && { image: img }),
-    () => current(canGl ? "gl" : "css", !wallpaper && !img ? "image-unavailable" : undefined), emit, perf.wake);
+    gl => current(gl && canGl ? "gl" : primary), pool, emit, perf.wake);
   function configure(el: HTMLElement, opts: SurfaceOptions) {
     if (targets.delete(el)) {
       for (const engine of engines) engine.remove(el);
       visibility?.unobserve(el);
       failures.delete(el);
+      fallback.delete(el);
       delete el.dataset.lgPath;
     }
     configured.set(el, opts);
@@ -268,21 +272,29 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     custom().add(el, opts);
   }
 
-  function report(el: HTMLElement) {
+  function report(el: HTMLElement, bounds?: DOMRectReadOnly) {
     if (!options.onState || !targets.has(el) || destroyed) return;
-    const rect = el.getBoundingClientRect();
+    const rect = bounds ?? el.getBoundingClientRect();
     if (!el.isConnected || !rect.width || !rect.height || rect.bottom <= 0 || rect.top >= innerHeight ||
         rect.right <= 0 || rect.left >= innerWidth) return emit({ renderer: "off", reason: "not-visible" }, el);
     const path = el.dataset.lgPath as LiquidGlass["mode"];
     const svgNarrow = !wide.matches && (path === "mirror" || path === "backdrop");
-    const failure = !img?.complete || !img.naturalWidth ? "image-unavailable" : failures.get(el);
+    const failure = !img?.complete || !img.naturalWidth ? "image-unavailable" : failures.get(el) ?? fallback.get(el);
     emit(current(svgNarrow ? "css" : path, failure), el);
   }
   const visibility = options.onState ? new IntersectionObserver(entries => {
-    for (const entry of entries) report(entry.target as HTMLElement);
+    for (const entry of entries) report(entry.target as HTMLElement, entry.boundingClientRect);
   }) : null;
+  let retryComposite: (() => void) | undefined;
+  let dpr = devicePixelRatio;
+  const resized = () => {
+    if (dpr === devicePixelRatio) return;
+    dpr = devicePixelRatio;
+    retryComposite?.();
+  };
   const imageChanged = () => {
     failures.clear();
+    if (img?.naturalWidth) retryComposite?.();
     for (const el of targets) report(el);
   };
   img?.addEventListener("load", imageChanged);
@@ -299,7 +311,7 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     let compEngine: Engine | undefined;
     const glTargets = new Set<HTMLElement>();
     const compTargets = new Set<HTMLElement>();
-    const fitsComposite = (el: HTMLElement) => el.dataset.lgEngine !== "gl" && compositeFits(el);
+
     const startGl = (): Engine => {
       glEngine = initGlass(bg, glTargets, full, { fadeOnScroll: fade, failure });
       engines.push(glEngine);
@@ -307,9 +319,30 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
       addClasses(CLS.liquid, CLS.gl);
       return glEngine;
     };
-    if (canComposite) {
-      for (const el of targets) (fitsComposite(el) || !canGl ? compTargets : glTargets).add(el);
-      compEngine = initComposite(bg, compTargets, full, failure);
+    if (pool) {
+      for (const el of targets) (el.dataset.lgEngine === "gl" ? glTargets : compTargets).add(el);
+      compEngine = initComposite(bg, compTargets, full, (el, reason) => {
+        if (reason === "composite-unfit" || reason === "composite-budget") {
+          compEngine!.remove(el);
+          el.dataset.lgPath = "gl";
+          fallback.set(el, reason);
+          if (!software(true)) (glEngine ?? startGl()).add(el);
+          return report(el);
+        }
+        failure(el, reason);
+      }, pool);
+      retryComposite = () => {
+        for (const el of targets) {
+          if (fallback.get(el) !== "composite-unfit") continue;
+          fallback.delete(el);
+          failures.delete(el);
+          glEngine?.remove(el);
+          el.dataset.lgPath = "composite";
+          compEngine!.add(el);
+          report(el);
+        }
+      };
+      window.addEventListener("resize", resized);
       engines.push(compEngine);
       mode = "composite";
       addClasses(CLS.liquid, CLS.composite);
@@ -320,14 +353,14 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     }
     if (compEngine || glEngine) {
       route = (el) => {
-        if (compEngine && (fitsComposite(el) || !canGl)) {
+        if (compEngine && el.dataset.lgEngine !== "gl") {
           el.dataset.lgPath = "composite";
           return compEngine;
         }
         el.dataset.lgPath = "gl";
         return glEngine ?? startGl();
       };
-    } else if (mapsUrl && !software && want !== "gl") {
+    } else if (mapsUrl && !software(false) && want !== "gl") {
       mode = isChromium() ? "backdrop" : "mirror";
       const wanted = { get matches() { return wide.matches && full.matches; } };
       const svg = initSvg(bg, mapsUrl, mode, new Set(targets), wanted);
@@ -372,13 +405,14 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
       el.dataset.lgReduced = reduced;
       el.toggleAttribute("data-lg-lite", lite());
       if (!move()) delete el.dataset.lgMoving;
-      report(el);
     }
     for (const el of configured.keys()) el.dataset.lgReduced = reduced;
     surfaces?.apply();
     const draw = () => engines.forEach(engine => engine.apply());
     if (animate && lite() && !solid()) liteTimer = window.setTimeout(draw, LITE_FADE);
     else draw();
+    // The compositor may have handed a card over to WebGL during its first layout.
+    if (options.onState) for (const el of targets) report(el);
   }
   const preference = () => {
     reducing = reduce.matches;
@@ -386,22 +420,25 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     apply();
   };
   function onScroll() {
-    if (!move() || !full.matches) return;
-    for (const el of targets) el.dataset.lgMoving = "";
+    if (!move() || !full.matches || !targets.size) return;
+    for (const el of targets) if (el.dataset.lgPath !== "composite") el.dataset.lgMoving = "";
     clearTimeout(moveTimer);
     moveTimer = window.setTimeout(() => {
       for (const el of targets) delete el.dataset.lgMoving;
     }, 140);
   }
+  window.addEventListener("scroll", onScroll, { passive: true, capture: true });
   reduce.addEventListener("change", preference);
   forced.addEventListener("change", preference);
   wide.addEventListener("change", preference);
-  window.addEventListener("scroll", onScroll, { passive: true, capture: true });
   for (const el of [...targets]) {
     if (wallpaper) configure(el, {});
     else visibility?.observe(el);
   }
   if (wallpaper) custom();
+  if (canComposite && want === "auto") checkAdapter()?.then(() => {
+    if (software(false)) apply();
+  });
   apply();
 
   function remove(el: HTMLElement) {
@@ -415,6 +452,7 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     configured.delete(el);
     states.delete(el);
     failures.delete(el);
+    fallback.delete(el);
     delete el.dataset.lgPath;
     delete el.dataset.lgReduced;
     delete el.dataset.lgLite;
@@ -449,17 +487,17 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
     setBackground(background) {
       if (destroyed) return;
       wallpaper = background;
+      window.removeEventListener("resize", resized);
       img?.removeEventListener("load", imageChanged);
       img?.removeEventListener("error", imageChanged);
       clearEngines();
-      mode = canGl ? "gl" : "css";
+      mode = primary;
       surfaces?.setBackground(background);
       for (const el of [...targets]) configure(el, {});
       custom();
     },
     setTier(value) {
       if (destroyed) return;
-      explicitTier = true;
       tier = value;
       perf.sync();
       apply();
@@ -484,10 +522,11 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
       for (const btn of liteButtons) btn.removeEventListener("click", onLiteClick);
       clearTimeout(liteTimer);
       clearTimeout(moveTimer);
+      window.removeEventListener("scroll", onScroll, true);
       reduce.removeEventListener("change", preference);
       forced.removeEventListener("change", preference);
       wide.removeEventListener("change", preference);
-      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", resized);
       img?.removeEventListener("load", imageChanged);
       img?.removeEventListener("error", imageChanged);
       visibility?.disconnect();
@@ -500,6 +539,7 @@ export function createLiquidGlass(options: LiquidGlassOptions = {}): LiquidGlass
         delete el.dataset.lgMoving;
       }
       clearEngines();
+      pool?.destroy();
       targets.clear();
       for (const el of states.keys()) emit({ renderer: "off" }, el);
       configured.clear();

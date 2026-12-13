@@ -8,7 +8,7 @@ Liquid glass cards over a fixed background image: compositor-driven refraction w
 
 | Path | Mode | Where it runs |
 | --- | --- | --- |
-| **Compositor** | `"composite"` | Chromium and Firefox (`ScrollTimeline` + `plus-lighter`). Scroll-driven background copies with SVG displacement filters stay aligned on the compositor thread with zero per-frame JS. Sticky cards, cards inside a nested scroller, very tall cards (> 2 viewports), or cards with `data-lg-engine="gl"` automatically route to WebGL. |
+| **Compositor** | `"composite"` | Chromium and Firefox (`ScrollTimeline` + `plus-lighter`). Used for the DOM `.lg-bg` background, wallpaper backgrounds and configurable surfaces alike. Scroll-driven background copies with SVG displacement filters stay aligned on the compositor thread: tall elements (a 12000px timeline) composite a viewport-sized crop, sticky and fixed elements, nested scrollers, scrolling hosts and translated ancestors use scroll timelines, so none of them needs JS per scroll frame. Cards with `data-lg-engine="gl"`, and the few cases listed under [Compositor coverage](#compositor-coverage), route to WebGL. |
 | **WebGL** | `"gl"` | Safari, mobile browsers, and cards that cannot use the compositor path. One shared WebGL context draws only the refracting rim band per card, over a pre-blurred fixed frost layer. |
 | **SVG** | `"backdrop"` / `"mirror"` | Wide screens (≥ 960px) without WebGL, when same-origin displacement maps (`maps`) are provided. |
 | **CSS** | `"css"` | Software GPUs, lite mode, `prefers-reduced-transparency: reduce`, or cards exceeding resource budgets. |
@@ -98,7 +98,7 @@ glass.remove(sidebar);
 | `local` | `boolean` | fixed for page surfaces; local in shadow roots, dialogs and `.lg-glass` cards | Put the layer inside the element so it moves with it or with an inner scroller. A `position: static` host gets inline `position: relative` (and `isolation: isolate` where needed) until `remove()` / `destroy()`, which restore the previous inline values. |
 | `onState` | `(state, el) => void` | — | Per-surface state callback. |
 
-Option changes redraw immediately; size changes are followed with a `ResizeObserver`. Tall elements (even 10000px+) draw only the visible range. Instances that share a background share one WebGL context and the sampled textures. `remove(el)` and `destroy()` release layers, canvases, contexts, observers and listeners, which matters on SPA pages. With the DOM `.lg-bg` background, `add(el)` without options keeps the legacy selector routing; options (or a wallpaper background) select this path.
+Option changes redraw immediately; size changes are followed with a `ResizeObserver`. Tall elements (even 10000px+) draw only the visible range. Instances that share a background share one WebGL context (when WebGL is needed at all) and the sampled textures. `remove(el)` and `destroy()` release layers, canvases, contexts, observers and listeners, which matters on SPA pages. With the DOM `.lg-bg` background, `add(el)` without options keeps the legacy selector routing; options (or a wallpaper background) select this path.
 
 ### Wallpaper without `.lg-bg`
 
@@ -119,13 +119,23 @@ glass.setBackground({ image: next, fit: "contain", position: "top", dim: 0, box:
 
 Pass the same `HTMLImageElement` the host shows (keeps its `referrerPolicy`), and pass `box` when the host's wallpaper element covers the scrollbar gutter (`position: fixed; inset: 0` with classic scrollbars). Call `refresh()` if the box moves without a scroll, resize or other render signal. The library samples the wallpaper; painting it stays with the host. A failed load, a tainted cross-origin image (`SecurityError`) or an image that is not loaded yet falls back to frosted glass and is reported through `onState`.
 
+### Compositor coverage
+
+In `auto` on Chromium and Firefox, every surface (legacy cards, wallpaper backgrounds and `add(el, options)`) is routed the same way: `composite` → `gl` (no compositor support, e.g. Safari) → `blur` (lite, a known software GPU, an unusable image, no WebGL) → `solid` (`reducedTransparency: "respect"` under `prefers-reduced-transparency: reduce`, `forced-colors: active`, no `backdrop-filter`). `engine: "gl"` or `data-lg-engine="gl"` forces WebGL.
+
+These run on the compositor with no JS per scroll frame: ordinary cards, elements taller than the viewport (a 970px crop for an 800px viewport follows the real top and bottom edges), `position: sticky` and `position: fixed` elements, elements inside nested scrollers, `local` hosts that scroll themselves (`overflow-y: auto` rails), ancestors with a `translate` (zero included), `overflow: clip`, popovers and `showModal()` dialogs, and open or closed shadow roots. An `extendTop` function is sampled once per scroll frame and only remeasures its own surface when the value changes; a constant number costs nothing.
+
+Still measured in JS: `local` surfaces whose ancestors scale them, and non-local overlays clipped by a separate ancestor's `overflow`. Call `refresh()` when a scroll range or position changes without a resize.
+
+A surface goes to WebGL, with a reason in `onState`, when its cropped texture exceeds 4096px per side or 4,000,000 physical pixels or its maps cannot be prepared (`composite-unfit`; a failed map retries once after an image or DPR change), or when the instance runs past 64 composited surfaces or 32,000,000 physical pixels (`composite-budget`). A page drawn wholly by the compositor never creates a WebGL context. Software-GPU detection uses the WebGPU adapter's `isFallbackAdapter` flag and opens no WebGL probe; when the browser reports no adapter, the frame monitor steps a slow device down instead.
+
 ### Tiers and reduced transparency
 
 Each instance has its own tier and its own automatic step-down, so several groups on one page do not affect each other:
 
-- `auto`: step down when frames drop, `move` first and then `lite`. With the DOM `.lg-bg` compositor path the step goes straight to `lite`.
+- `auto`: step down when frames drop. Compositor surfaces go straight to `lite` (no WebGL is created on the way); WebGL surfaces go `move` first and then `lite`.
 - `full`: never step down; refraction keeps drawing while scrolling.
-- `move`: a surface hides its rim while its own position or wallpaper sample changes and shows it again 140 ms after it stops. Stationary surfaces (fixed or sticky panes while another column scrolls) keep their rim.
+- `move`: on WebGL, a surface hides its rim while its own position or wallpaper sample changes and shows it again 140 ms after it stops; stationary surfaces (fixed or sticky panes while another column scrolls) keep their rim. On the compositor nothing is redrawn while scrolling, so `move` behaves like `full`: the rim stays, and the state is `{ renderer: "composite", fade: false }` with no move reason.
 - `lite`: frost only, no refraction.
 
 `fadeOnScroll: true` on an `auto` instance fades rims in motion (reported as `fade: true` with no reason) without pretending to be a manual `move`. The global `setLite()` / `isLite()` / `perfChoice()` and `lg:lite` / `lg:full` events keep working and apply to `auto` instances.
@@ -142,7 +152,7 @@ createLiquidGlass({
 });
 ```
 
-Called per surface and only on change; `remove(el)` and `destroy()` report `{ renderer: "off" }`. `blur` (frosted glass) and `solid` are separate. Reasons: `reduced-transparency`, `forced-colors`, `backdrop-unavailable`, `manual-lite`, `performance-lite`, `manual-move`, `performance-move`, `image-unavailable`, `image-security`, `webgl-unavailable`, `context-lost`, `software-gpu`, `not-visible`. The legacy `mode` getter still reports `"css"` for fallback paths.
+Called per surface and only on change; `remove(el)` and `destroy()` report `{ renderer: "off" }`. `blur` (frosted glass) and `solid` are separate. Reasons: `reduced-transparency`, `forced-colors`, `backdrop-unavailable`, `manual-lite`, `performance-lite`, `manual-move`, `performance-move` (WebGL only), `composite-unfit`, `composite-budget` (with `renderer: "gl"` after the hand-off), `image-unavailable`, `image-security`, `webgl-unavailable`, `context-lost`, `software-gpu`, `not-visible`. The legacy `mode` getter still reports `"css"` for fallback paths.
 
 ### Styles in shadow roots and userscripts
 
@@ -262,7 +272,7 @@ Tokens are declared inside `:where(:root)` so any stylesheet rule overrides them
 ## Resource budgets & security
 
 - **Cross-origin images**: cross-origin URLs load with `crossOrigin = "anonymous"` (preserving explicit `crossorigin` and `referrerpolicy` attributes on generated copies). If an image cannot be sampled (e.g. missing CORS headers or cross-origin redirect), the engine catches `SecurityError` and falls back to CSS frosted glass.
-- **Budgets**: active refracting cards are capped at 64, distinct blur radii at 8 (`0–64px`), and per-card / total physical pixel budgets are re-evaluated on resize. Any card exceeding the budget falls back cleanly to CSS frosted glass.
+- **Budgets**: composited surfaces are capped at 64 per instance, distinct legacy blur radii at 8 (`0–64px`), and per-surface (4096px, 4,000,000 px) / total (32,000,000 px) physical pixel budgets are re-evaluated on resize. A surface past a compositor budget hands off to WebGL (`composite-unfit` / `composite-budget`); past the WebGL budget it falls back to CSS frosted glass.
 
 ## Userscripts (IIFE build)
 
@@ -288,7 +298,8 @@ pnpm check   # TypeScript type check
 pnpm dev     # local demo server (vite --config vite.config.ts demo)
 # demos: index, compare, surfaces (two groups, tiers, wallpaper fit/position/dim, 12000px timeline, onState log),
 # roots (open/closed shadow roots, sticky, nested scroller, modal), surfaces-check (assertions),
-# cursor-shadow-modal, iife-smoke. They import ../dist, so run `pnpm build` and serve the repo root.
+# compositor (wallpaper + configurable surfaces on the compositor: 12000px timeline, sticky, fixed, rail, translated,
+# nested, local, shadow roots, dialog, popover; ?engine=gl forces WebGL), cursor-shadow-modal, iife-smoke. They import ../dist, so run `pnpm build` and serve the repo root.
 pnpm maps    # regenerate pre-baked SVG displacement maps in maps/
 ```
 
