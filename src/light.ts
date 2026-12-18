@@ -1,5 +1,7 @@
 // The rim highlight's light: one light for the whole screen, following the mouse; without a
-// mouse (or while it rests outside the window) it drifts slowly by itself.
+// mouse it drifts slowly by itself. With a mouse it stays where the pointer left the window: a
+// drift there repaints every lit card twenty times a second for as long as the page is open,
+// which made heavy pages (large images, many cards) flicker in some GPU setups.
 //
 // The light's position is written on each card (in card coordinates), and only on cards it
 // reaches. Writing it on <html> or using background-attachment: fixed would restyle the whole
@@ -49,7 +51,8 @@ export function initPointerLight(cards: Set<HTMLElement>): PointerLight {
 
   let x = window.innerWidth * 0.3;
   let y = window.innerHeight * 0.12;
-  let idle = true;
+  /** Drifting by itself: only without a mouse. */
+  let idle = !fine.matches;
   let raf = 0;
   let last = 0;
   let destroyed = false;
@@ -116,15 +119,13 @@ export function initPointerLight(cards: Set<HTMLElement>): PointerLight {
     y = e.clientY;
     schedule();
   };
-  const onPointerLeave = () => {
-    idle = true;
+  const onFineChange = () => {
+    idle = !fine.matches;
     schedule();
   };
 
-  if (fine.matches) {
-    window.addEventListener("pointermove", onPointerMove, { passive: true });
-    document.documentElement.addEventListener("pointerleave", onPointerLeave);
-  }
+  window.addEventListener("pointermove", onPointerMove, { passive: true });
+  fine.addEventListener("change", onFineChange);
 
   return {
     add(card) {
@@ -145,7 +146,7 @@ export function initPointerLight(cards: Set<HTMLElement>): PointerLight {
       window.removeEventListener("resize", schedule);
       reduce.removeEventListener("change", schedule);
       window.removeEventListener("pointermove", onPointerMove);
-      document.documentElement.removeEventListener("pointerleave", onPointerLeave);
+      fine.removeEventListener("change", onFineChange);
       cards.clear();
     },
   };
