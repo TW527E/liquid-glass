@@ -874,6 +874,16 @@ export function initComposite(
     schedule();
   });
   resize.observe(document.documentElement);
+  // Each card keeps two copies of the background on GPU layers. On a long page with many cards
+  // that outgrows the browser's GPU memory, and Chromium then drops and repaints the cards' text
+  // (it flickers away). Cards more than a quarter screen away are marked far: liquid-glass.css hides
+  // their layers and lets the browser's backdrop blur stand in until they come close.
+  const far = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const card = entry.target as HTMLElement;
+      if (panes.has(card)) card.toggleAttribute("data-lg-far", !entry.isIntersecting);
+    }
+  }, { rootMargin: "25% 0px" });
   window.addEventListener("resize", schedule, { passive: true });
   document.fonts?.ready.then(schedule);
   // Entrance animations and transitions move cards with transforms; re-place once they end
@@ -933,6 +943,7 @@ export function initComposite(
     const pane = pool.create(card, box);
     panes.set(card, pane);
     resize.observe(card);
+    far.observe(card);
   };
   const detach = (card: HTMLElement) => {
     const pane = panes.get(card);
@@ -941,6 +952,8 @@ export function initComposite(
     pane.frost.img.onload = pane.sharp.img.onload = null;
     pool.remove(pane);
     resize.unobserve(card);
+    far.unobserve(card);
+    card.removeAttribute("data-lg-far");
     panes.delete(card);
   };
 
@@ -983,6 +996,7 @@ export function initComposite(
       cancelAnimationFrame(pending);
       pending = 0;
       resize.disconnect();
+      far.disconnect();
       imgObserver.disconnect();
       rootObserver.disconnect();
       window.removeEventListener("resize", schedule);

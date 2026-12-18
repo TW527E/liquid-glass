@@ -280,7 +280,7 @@ html.lg-overscroll body {
   display: block;
 }
 
-/* gl.ts: a card more than a screen away has no glass layers of its own. The browser's backdrop
+/* gl.ts and composite.ts: a card far off screen has no glass layers of its own. The browser's backdrop
    blur stands in, should the card scroll in before the script catches up (a busy main thread).
    Then the card's own colour has often not been painted yet either, so the blur carries it. */
 .lg-glass[data-refract-ready][data-lg-far] > .lg-refract {
