@@ -88,6 +88,10 @@ pnpm maps    # 重新产生 maps/ 里的 SVG 位移贴图
 
 `demo/` 里的示例：`index`、`showcase`（文档截屏的来源，见 `scripts/docs-screenshots.mjs`）、`compare`、`surfaces`、`roots`、`compositor`（加 `?engine=gl` 强制用 WebGL）、`cursor-shadow-modal`，以及用来自动检查的 `surfaces-check`、`cursor-check`、`iife-smoke`。
 
+### 发布新版本
+
+把 `package.json` 的 `version` 改成新版本后合并到 `main`，[Publish workflow](.github/workflows/publish.yml) 就会构建、检查、带 provenance 发布到 npm，再打上 `v<version>` 标签并创建 GitHub Release。版本号带连字符（例如 `0.4.0-beta.1`）会发布到 `next` 标签，并标记为预发布版本。仓库里没有保存 npm 令牌，npm 通过[可信发布者](https://docs.npmjs.com/trusted-publishers)信任这个 workflow。
+
 ## 授权
 
 [MIT](LICENSE)
