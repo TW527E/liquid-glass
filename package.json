@@ -1,7 +1,7 @@
 {
   "name": "@tw527e/liquid-glass",
-  "version": "0.3.1",
-  "description": "Liquid glass cards over a background image: WebGL edge refraction with SVG and CSS fallbacks.",
+  "version": "0.3.2",
+  "description": "Liquid glass cards over a background image: compositor and WebGL edge refraction with SVG and CSS fallbacks, plus an iPadOS-style magnetic pointer.",
   "type": "module",
   "license": "MIT",
   "author": "TW527E",
@@ -10,6 +10,21 @@
     "url": "git+https://github.com/TW527E/liquid-glass.git"
   },
   "homepage": "https://github.com/TW527E/liquid-glass#readme",
+  "bugs": {
+    "url": "https://github.com/TW527E/liquid-glass/issues"
+  },
+  "keywords": [
+    "liquid-glass",
+    "glassmorphism",
+    "glass",
+    "refraction",
+    "webgl",
+    "backdrop-filter",
+    "svg-filter",
+    "frosted-glass",
+    "cursor",
+    "ipados"
+  ],
   "packageManager": "pnpm@12.16.1",
   "sideEffects": [
     "*.css"
@@ -39,5 +54,8 @@
   "devDependencies": {
     "typescript": "^6.0.3",
     "vite": "^8.4.2"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

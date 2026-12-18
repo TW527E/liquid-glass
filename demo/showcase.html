@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Liquid Glass showcase</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="../dist/liquid-glass.css" />
+  <link rel="stylesheet" href="../dist/components.css" />
+  <style>
+    /* The page the docs screenshots are taken from (scripts/docs-screenshots.mjs).
+       Query: ?theme=light|dark, ?lite=1, ?engine=composite|gl|svg, ?cursor=1 */
+    :root { color-scheme: light dark; }
+    body { margin: 0; font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--lg-text); }
+    .page { max-width: 1120px; margin: 0 auto; padding: 32px 28px 64px; display: grid; gap: 22px; }
+    .bar { display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 18px; }
+    .bar strong { font-size: 15px; letter-spacing: .01em; }
+    .bar .spacer { flex: 1; }
+    .hero { min-height: 230px; display: grid; align-content: end; gap: 10px; padding: 34px 36px; }
+    .hero h1 { margin: 0; font: 650 52px/1.05 Georgia, "Times New Roman", serif; letter-spacing: -.015em; }
+    .hero p { margin: 0; max-width: 560px; color: var(--lg-text-muted); }
+    .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 22px; }
+    .card { min-height: 150px; padding: 24px 26px; }
+    .card h2, .lg-tile h3 { margin: 0 0 6px; font-size: 19px; }
+    .card p, .lg-tile p { margin: 0; color: var(--lg-text-muted); font-size: 14px; }
+    code { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; opacity: .8; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .lg-tile { padding: 22px 24px; min-height: 120px; text-decoration: none; color: inherit; }
+    .warm { --lg-tint: rgb(163 80 43 / .42); }
+    .sky { --lg-tint: rgb(40 110 200 / .42); }
+    .strong { --lg-tint-amount: 55%; }
+    .field-row { display: grid; gap: 10px; }
+    .lg-field { width: 100%; box-sizing: border-box; }
+  </style>
+</head>
+<body>
+  <div class="lg-bg" aria-hidden="true"><img class="lg-bg__img" alt="" /><div class="lg-bg__scrim"></div></div>
+  <main class="page">
+    <nav class="bar lg-bar lg-glass lg-glass--clear" id="bar">
+      <strong>liquid-glass</strong>
+      <span class="spacer"></span>
+      <button class="lg-pill lg-glass" type="button">Docs</button>
+      <button class="lg-pill lg-glass" type="button">Demo</button>
+      <button class="lg-pill lg-glass lg-glass--tint sky" type="button">Install</button>
+    </nav>
+
+    <section class="lg-card hero lg-glass" data-lg-refract id="hero">
+      <h1>Liquid Glass</h1>
+      <p>Glass cards over your own background image, with real edge refraction that stays aligned while the page scrolls.</p>
+      <div class="controls">
+        <button class="lg-btn lg-glass" type="button" id="cta">Get started</button>
+        <button class="lg-pill lg-glass lg-glass--tint warm strong" type="button">Tinted pill</button>
+        <code id="mode"></code>
+      </div>
+    </section>
+
+    <div class="row" id="variants">
+      <section class="lg-card card lg-glass" data-lg-refract><h2>Default</h2><p>Frosted surface with a refracting rim.</p><code>.lg-glass</code></section>
+      <section class="lg-card card lg-glass lg-glass--clear" data-lg-refract><h2>Clear</h2><p>Lighter blur, more of the background shows through.</p><code>.lg-glass--clear</code></section>
+      <section class="lg-card card lg-glass lg-glass--tint warm" data-lg-refract><h2>Tint</h2><p>Mixes an accent colour into the glass.</p><code>.lg-glass--tint</code></section>
+    </div>
+
+    <div class="row" id="components">
+      <a class="lg-tile lg-glass lg-glass--tint sky strong" href="#tile" data-lg-refract data-lg-cursor="lift">
+        <h3>Tile</h3>
+        <p>Interactive tile that lifts under the pointer.</p>
+      </a>
+      <div class="lg-card card lg-glass lg-glass--clear" data-lg-refract>
+        <h2>Field</h2>
+        <div class="field-row">
+          <input class="lg-field" type="text" placeholder="Recessed input field" aria-label="Example field" />
+        </div>
+      </div>
+      <div class="lg-card card lg-glass" data-lg-refract>
+        <h2>Buttons</h2>
+        <div class="controls">
+          <button class="lg-btn lg-glass" type="button" id="btn-a">Button</button>
+          <button class="lg-pill lg-glass" type="button">Pill</button>
+        </div>
+      </div>
+    </div>
+  </main>
+  <script type="module">
+    import { createLiquidGlass, preload, showBackground } from "../dist/liquid-glass.js";
+    const q = new URLSearchParams(location.search);
+    const theme = q.get("theme");
+    if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+    const engine = q.get("engine") ?? "auto";
+    const glass = createLiquidGlass({
+      maps: "../maps/",
+      engine,
+      perf: false,
+      liteToggle: null,
+      cursor: q.has("cursor") ? { hideNative: false } : false,
+    });
+    if (q.get("lite") === "1") glass.setLite(true);
+    window.__glass = glass;
+    document.getElementById("mode").textContent = glass.isLite() ? "mode: lite (CSS frost)" : `mode: ${glass.mode}`;
+    const img = document.querySelector(".lg-bg__img");
+    preload("bg.webp").then((src) => showBackground(img, src, { fadeMs: 0 })).then(() => {
+      document.documentElement.dataset.ready = "1";
+    });
+  </script>
+</body>
+</html>
