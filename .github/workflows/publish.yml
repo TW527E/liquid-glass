@@ -1,0 +1,93 @@
+# Publishes to npm when the version in package.json changes on main.
+#
+# A push to main that changes package.json compares its "version" with npm. If that version is
+# not on npm yet, it builds, checks, publishes with provenance (npm trusted publishing over
+# OIDC, no token stored in the repository), then tags v<version> and creates the GitHub
+# release. A version with a hyphen (0.4.0-beta.1) goes to the "next" dist-tag and becomes a
+# pre-release. Run it by hand from the Actions tab to retry a failed run: steps already done
+# (npm version, tag, release) are skipped.
+#
+# One-time setup on npmjs.com: package Settings → Trusted Publisher → GitHub Actions,
+# organization/user TW527E, repository liquid-glass, workflow file publish.yml.
+name: Publish
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  workflow_dispatch:
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Read version
+        id: version
+        run: |
+          name="$(node -p 'require("./package.json").name')"
+          version="$(node -p 'require("./package.json").version')"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$name@$version is already on npm."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+          case "$version" in *-*) echo "dist_tag=next" >> "$GITHUB_OUTPUT" ;; *) echo "dist_tag=latest" >> "$GITHUB_OUTPUT" ;; esac
+
+      - name: Build and check
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm check
+          pnpm build
+          banner="$(head -n 3 dist/liquid-glass.iife.js)"
+          echo "$banner" | grep -q "v${{ steps.version.outputs.version }}" || { echo "::error::IIFE banner does not match package.json version"; exit 1; }
+
+      - name: Publish to npm
+        if: steps.version.outputs.published == 'false'
+        env:
+          DIST_TAG: ${{ steps.version.outputs.dist_tag }}
+        run: |
+          # Trusted publishing needs npm 11.5.1 or newer.
+          npm install -g npm@latest
+          npm publish --provenance --access public --tag "$DIST_TAG" --ignore-scripts
+
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          NAME: ${{ steps.version.outputs.name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            exit 0
+          fi
+          pre=""
+          case "$VERSION" in *-*) pre="--prerelease" ;; esac
+          notes="npm: https://www.npmjs.com/package/$NAME/v/$VERSION"
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            --title "v$VERSION" \
+            --generate-notes \
+            --notes "$notes" \
+            $pre

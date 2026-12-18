@@ -88,6 +88,10 @@ pnpm maps    # regenerate the SVG displacement maps in maps/
 
 Demos in `demo/`: `index`, `showcase` (the docs screenshots, `scripts/docs-screenshots.mjs`), `compare`, `surfaces`, `roots`, `compositor` (`?engine=gl` forces WebGL), `cursor-shadow-modal`, and the assertion pages `surfaces-check`, `cursor-check` and `iife-smoke`.
 
+### Releasing
+
+Raise `version` in `package.json` and merge to `main`. The [Publish workflow](.github/workflows/publish.yml) then builds and checks the package, publishes it to npm with provenance, tags `v<version>` and creates the GitHub release. A version with a hyphen (`0.4.0-beta.1`) is published under the `next` dist-tag as a pre-release. No npm token is stored in the repository: npm trusts this workflow through [trusted publishing](https://docs.npmjs.com/trusted-publishers).
+
 ## License
 
 [MIT](LICENSE)
