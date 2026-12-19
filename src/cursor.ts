@@ -421,6 +421,12 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     }
     if (moving || !drawn) {
       drawn = !moving;
+      // On its way back from a card the ring is still card-sized for a few frames. Wearing the
+      // dot's material then (its solid colour and blur) laid a grey frosted pane over the card
+      // for a moment; keep the light snapped look until it is nearly dot-sized again.
+      const dot = dotSize();
+      const settling = !target && !beam && (cur.w > dot * 1.6 || cur.h > dot * 1.6);
+      if (settling !== ring.classList.contains("is-settling")) ring.classList.toggle("is-settling", settling);
       ring.style.width = `${cur.w}px`;
       ring.style.height = `${cur.h}px`;
       ring.style.borderRadius = `${cur.r}px`;

@@ -502,6 +502,13 @@ export function placeComposite(pane: Pane, layer: HTMLElement, rect: DOMRectRead
   return true;
 }
 
+/** Resolves once an image URL is decoded (or failed: never block the swap on an error). */
+function decoded(url: string): Promise<void> {
+  const img = new Image();
+  img.src = url;
+  return img.decode().catch(() => undefined);
+}
+
 function makeLayer(kind: "frost" | "sharp"): Layer {
   const wrap = document.createElement("div");
   wrap.className = `lg-cg__layer lg-cg__${kind}`;
@@ -668,11 +675,14 @@ export function createCompositePool() {
     pane.key = key;
     totalPixels = projectedTotal;
     pixels.set(pane, area);
-    acquireStatics(key, w, h, radius, ratio, band).then((statics) => {
+    acquireStatics(key, w, h, radius, ratio, band).then(async (statics) => {
       if (!statics) {
         if (!destroyed && pane.alive && pane.key === key) ready(false);
         return;
       }
+      // Decode the new map before swapping it in: an undecoded map leaves the card without its
+      // glass for a frame (it blinks), most visibly when an existing card changes size.
+      if (pane.staticsKey) await decoded(statics.map);
       if (destroyed || !pane.alive || pane.key !== key) {
         releaseStatics(key, true);
         return;
@@ -878,19 +888,35 @@ export function initComposite(
   // that outgrows the browser's GPU memory, and Chromium then drops and repaints the cards' text
   // (it flickers away). Cards more than a quarter screen away are marked far: liquid-glass.css hides
   // their layers and lets the browser's backdrop blur stand in until they come close.
+  // Half a screen: a quick flick still finds the layers back (and raster) before the card shows.
   const far = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       const card = entry.target as HTMLElement;
-      if (panes.has(card)) card.toggleAttribute("data-lg-far", !entry.isIntersecting);
+      const pane = panes.get(card);
+      if (!pane) continue;
+      const wasFar = card.hasAttribute("data-lg-far");
+      card.toggleAttribute("data-lg-far", !entry.isIntersecting);
+      // Shown again: its drift restarted while hidden. Line it up before this frame paints.
+      if (wasFar && entry.isIntersecting) syncPane(pane);
     }
-  }, { rootMargin: "25% 0px" });
+  }, { rootMargin: "50% 0px" });
   window.addEventListener("resize", schedule, { passive: true });
   document.fonts?.ready.then(schedule);
   // Entrance animations and transitions move cards with transforms; re-place once they end
+  // Only motion that can move a card matters: a transition on the card itself or on one of its
+  // ancestors, of a property that changes geometry. Colour, opacity, the cursor and links inside
+  // cards ended transitions constantly, and every re-place restarts all scroll animations.
+  const GEOMETRY = /^(transform|translate|scale|rotate|top|left|right|bottom|inset|width|height|margin|padding|grid|flex)/;
+  const movesCard = (t: Element) => {
+    for (const card of panes.keys()) if (t === card || t.contains(card)) return true;
+    return false;
+  };
   const onAnimTransitionEnd = (e: Event) => {
     const t = e.target;
-    if (t === bgScrim) scrims();
-    else if (t instanceof Element && !t.closest(".lg-refract")) schedule();
+    if (t === bgScrim) return scrims();
+    if (!(t instanceof Element) || t.closest(".lg-refract")) return;
+    if (e instanceof TransitionEvent && !GEOMETRY.test(e.propertyName)) return;
+    if (movesCard(t)) schedule();
   };
   const animTypes = ["animationend", "transitionend"] as const;
   for (const type of animTypes) {
@@ -985,10 +1011,13 @@ export function initComposite(
       targets.delete(card);
       detach(card);
     },
+    // Re-measure and re-place every card. A card whose size, radius and pixel ratio are
+    // unchanged keeps its filter: rebuilding it anyway made every pane on the page blink after
+    // each layout change, page swap or theme switch.
     invalidate() {
       if (destroyed) return;
-      for (const pane of panes.values()) pane.key = "";
       schedule();
+      images();
     },
     destroy() {
       if (destroyed) return;

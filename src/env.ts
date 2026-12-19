@@ -98,6 +98,13 @@ export function syncDrift(source: Element | null | undefined, copy: Element) {
   const a = cssAnimation(source);
   const b = cssAnimation(copy);
   if (!a || !b) return;
+  // The page may start the background part-way through (a negative animation-delay): take its
+  // timing too, or the copy runs at another point of the drift and the photo seems to jump.
+  const timing = a.effect?.getTiming();
+  const own = b.effect?.getTiming();
+  if (timing && own && (own.delay !== timing.delay || own.duration !== timing.duration)) {
+    b.effect!.updateTiming({ delay: timing.delay, duration: timing.duration as number | string, iterations: timing.iterations, direction: timing.direction });
+  }
   // Same start on the same timeline: identical from then on, even while one is still pending
   if (a.startTime !== null && a.timeline === b.timeline) b.startTime = a.startTime;
   else b.currentTime = a.currentTime;
