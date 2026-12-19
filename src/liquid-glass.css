@@ -287,14 +287,11 @@ html.lg-overscroll body {
   display: none;
 }
 
+/* Plain blur only: the stand-in must look like the copy it replaces. The extra contrast and
+   brightness of the blur-only tone made a card flash brighter for a frame on its way back. */
 .lg-glass:not([data-lg-path="backdrop"])[data-refract-ready][data-lg-far] {
-  -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-tone);
-  backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-tone);
-}
-
-.lg-glass--clear:not([data-lg-path="backdrop"])[data-refract-ready][data-lg-far] {
-  -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-clear-tone);
-  backdrop-filter: blur(var(--lg-blur)) saturate(180%) var(--lg-glass-clear-tone);
+  -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(180%);
+  backdrop-filter: blur(var(--lg-blur)) saturate(180%);
 }
 
 /* gl.ts puts a position: fixed frost inside; will-change: transform would pin it to this box */
@@ -731,6 +728,16 @@ html.lg-cursor-hidden [data-lg-cursor="native"] * {
     0 22px 54px rgb(0 0 0 / 0.24),
     inset 0 1px 0 var(--lg-edge),
     inset 0 -1px 0 var(--lg-edge-dim);
+}
+
+/* Shrinking back from a card: the light snapped look, not the dot's solid colour and blur */
+.lg-cursor.is-settling:not(.is-snapped):not(.is-text) {
+  background: var(--lg-pointer-wide);
+  box-shadow:
+    inset 0 1px 0 var(--lg-pointer-snap-edge),
+    inset 0 0 0 1px var(--lg-pointer-edge);
+  -webkit-backdrop-filter: var(--lg-pointer-no-blur);
+  backdrop-filter: var(--lg-pointer-no-blur);
 }
 
 /* Text beam mode */

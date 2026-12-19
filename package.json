@@ -1,6 +1,6 @@
 {
   "name": "@tw527e/liquid-glass",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Liquid glass cards over a background image: compositor and WebGL edge refraction with SVG and CSS fallbacks, plus an iPadOS-style magnetic pointer.",
   "type": "module",
   "license": "MIT",
