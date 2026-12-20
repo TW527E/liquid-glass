@@ -40,8 +40,8 @@ export interface CursorOptions {
   /** Auto-fade idle dot after N ms without movement; 0 disables (default 3000 when hideNative, else 0). */
   idleHideMs?: number;
   /**
-   * Extra documents or closed shadow roots to hit-test (pointer events on closed shadows only
-   * expose the host). Defaults to the main document only.
+   * Extra shadow roots to hit-test, closed ones included (pointer events on closed shadows only
+   * expose the host). Defaults to the main document only; iframe documents are not supported.
    */
   roots?: (Document | ShadowRoot)[];
   /** Map the hit element to a snap target, rect-only geometry, or `null` to skip. */
@@ -111,9 +111,12 @@ function validateSelector(sel: string, name: string, scope: ParentNode = documen
   return sel;
 }
 
-/** A Document from any same-origin realm (an iframe's contentDocument) or a ShadowRoot. */
+/**
+ * The page's own document or a shadow root. Iframe documents are not supported: their pointer
+ * events, hit-testing and target rectangles all use the frame's own coordinates.
+ */
 function isRoot(root: unknown): root is Document | ShadowRoot {
-  return root instanceof ShadowRoot || (typeof root === "object" && root !== null && (root as Node).nodeType === 9);
+  return root === document || root instanceof ShadowRoot;
 }
 
 function validateRoots(roots: (Document | ShadowRoot)[] | undefined): (Document | ShadowRoot)[] {
@@ -121,7 +124,7 @@ function validateRoots(roots: (Document | ShadowRoot)[] | undefined): (Document 
   if (!Array.isArray(roots)) throw new TypeError("Invalid cursor roots option");
   for (const root of roots) {
     if (!isRoot(root)) {
-      throw new TypeError("Invalid cursor roots entry");
+      throw new TypeError("Cursor roots must be the page document or a ShadowRoot (iframe documents are not supported)");
     }
   }
   return roots;
@@ -484,15 +487,6 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       const inner = root.elementFromPoint(x, y);
       if (inner) {
         const pierced = pierceOpenShadow(inner, x, y);
-        if (pierced) return pierced;
-      }
-    }
-    for (const root of extraRoots) {
-      if (root === document || root.nodeType !== 9) continue;
-      // An iframe's elements belong to its own realm, so test the node type, not instanceof.
-      const el = (root as Document).elementFromPoint(x, y);
-      if (el) {
-        const pierced = pierceOpenShadow(el, x, y);
         if (pierced) return pierced;
       }
     }
@@ -872,7 +866,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     addRoot(root: Document | ShadowRoot) {
       if (destroyed) return;
       if (!isRoot(root)) {
-        throw new TypeError("Invalid cursor root");
+        throw new TypeError("Cursor roots must be the page document or a ShadowRoot (iframe documents are not supported)");
       }
       if (extraRootSet.has(root)) return;
       validateSelector(selector, "selector", root instanceof ShadowRoot ? root : root);

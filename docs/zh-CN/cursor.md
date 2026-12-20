@@ -34,7 +34,7 @@ const pointer = initCursor({ defaultEffect: "highlight" }); // 不创建玻璃�
 | `parallax` | `number` | `0.2` | 吸附中的控件跟着光标移动的比例。 |
 | `maxShift` | `number` | `8` | 最大位移，单位 px。 |
 | `idleHideMs` | `number` | 有 `hideNative` 时 `3000`，否则 `0` | 闲置多少 ms 后淡出圆点（`0` 表示不淡出）。 |
-| `roots` | `(Document \| ShadowRoot)[]` | `[document]` | 额外要做命中测试的 root，封闭的 shadow root 也可以。 |
+| `roots` | `(Document \| ShadowRoot)[]` | `[document]` | 额外要做命中测试的 shadow root，封闭的也可以。不支持 iframe 的 document。 |
 | `resolve` | `(hit) => Element \| rect \| null` | — | 把命中的元素对应到要吸附的元素（或矩形），返回 `null` 则忽略。 |
 | `variant` | `(target) => string \| undefined` | — | 在光标外框设置 `data-lg-variant`，方便网站自己调样式，例如 `nav` 或 `slider`。 |
 | `tone` | `(el) => "light" \| "dark" \| undefined` | 依 `color` 推断 | 光标底下要用哪一组配色。 |
