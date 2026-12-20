@@ -111,11 +111,16 @@ function validateSelector(sel: string, name: string, scope: ParentNode = documen
   return sel;
 }
 
+/** A Document from any same-origin realm (an iframe's contentDocument) or a ShadowRoot. */
+function isRoot(root: unknown): root is Document | ShadowRoot {
+  return root instanceof ShadowRoot || (typeof root === "object" && root !== null && (root as Node).nodeType === 9);
+}
+
 function validateRoots(roots: (Document | ShadowRoot)[] | undefined): (Document | ShadowRoot)[] {
   if (roots === undefined) return [];
   if (!Array.isArray(roots)) throw new TypeError("Invalid cursor roots option");
   for (const root of roots) {
-    if (root !== document && !(root instanceof ShadowRoot)) {
+    if (!isRoot(root)) {
       throw new TypeError("Invalid cursor roots entry");
     }
   }
@@ -197,6 +202,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
   if (topLayer) ring.setAttribute("popover", "manual");
 
   let snapRectOverride: DOMRectReadOnly | null = null;
+  let snapGeometry: { getBoundingClientRect(): DOMRectReadOnly } | null = null;
 
   let destroyed = false;
   let visible = false;
@@ -325,6 +331,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     targetRect = null;
     targetRectDirty = false;
     snapRectOverride = null;
+    snapGeometry = null;
     activeEffect = null;
     canMagnetizeTarget = false;
     ring.classList.remove("is-snapped", "is-wide", "is-lift");
@@ -358,7 +365,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     if (!target) return { x: px, y: py, w: dot, h: dot, r: dot / 2, s };
     if (!targetRect || targetRectDirty) {
       // Subtract our own magnetic shift so cached base rect never drifts with target.style.translate
-      const r = snapRectOverride ?? target.getBoundingClientRect();
+      const r = snapGeometry?.getBoundingClientRect() ?? target.getBoundingClientRect();
       const ox = Number.isFinite(lastMagX) ? lastMagX : 0;
       const oy = Number.isFinite(lastMagY) ? lastMagY : 0;
       targetRect = { left: r.left - ox, top: r.top - oy, width: r.width, height: r.height };
@@ -481,9 +488,10 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       }
     }
     for (const root of extraRoots) {
-      if (root === document || !(root instanceof Document)) continue;
-      const el = root.elementFromPoint(x, y);
-      if (el instanceof Element) {
+      if (root === document || root.nodeType !== 9) continue;
+      // An iframe's elements belong to its own realm, so test the node type, not instanceof.
+      const el = (root as Document).elementFromPoint(x, y);
+      if (el) {
         const pierced = pierceOpenShadow(el, x, y);
         if (pierced) return pierced;
       }
@@ -591,6 +599,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
 
     let snapEl: HTMLElement = hit;
     snapRectOverride = null;
+    snapGeometry = null;
     if (resolveFn && el) {
       const resolved = resolveFn(el);
       if (resolved === null) {
@@ -600,6 +609,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
         return;
       }
       if (isCursorGeometry(resolved)) {
+        snapGeometry = resolved;
         snapRectOverride = resolved.getBoundingClientRect();
       } else {
         const snap = resolved as Element;
@@ -861,7 +871,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     },
     addRoot(root: Document | ShadowRoot) {
       if (destroyed) return;
-      if (root !== document && !(root instanceof ShadowRoot)) {
+      if (!isRoot(root)) {
         throw new TypeError("Invalid cursor root");
       }
       if (extraRootSet.has(root)) return;
@@ -877,6 +887,11 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       if (i >= 0) extraRoots.splice(i, 1);
       extraRootSet.delete(root);
       unbindRoot(root);
+      // MutationObserver has no per-target unobserve: rebuild it without the removed root.
+      topLayerObserver.disconnect();
+      topLayerObserver.observe(document.documentElement, observerOpts);
+      for (const r of extraRoots) topLayerObserver.observe(r instanceof ShadowRoot ? r : r.documentElement, observerOpts);
+      if (topLayer && ring.parentElement) topLayerObserver.observe(ring.parentElement, { childList: true });
     },
     setHideNative(hide: boolean) {
       if (destroyed) return;

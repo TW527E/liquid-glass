@@ -749,7 +749,9 @@ html.lg-cursor-hidden [data-lg-cursor="native"] * {
 }
 
 /* Lite mode: drop backdrop-filter on the pointer so hideNative stays fast on weak GPUs */
-.lg-lite .lg-cursor {
+.lg-lite .lg-cursor,
+.lg-lite .lg-cursor.is-text,
+.lg-lite .lg-cursor.is-settling:not(.is-snapped):not(.is-text) {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }

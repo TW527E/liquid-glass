@@ -906,7 +906,7 @@ export function initComposite(
   // Only motion that can move a card matters: a transition on the card itself or on one of its
   // ancestors, of a property that changes geometry. Colour, opacity, the cursor and links inside
   // cards ended transitions constantly, and every re-place restarts all scroll animations.
-  const GEOMETRY = /^(transform|translate|scale|rotate|top|left|right|bottom|inset|width|height|margin|padding|grid|flex)/;
+  const GEOMETRY = /^(transform|translate|scale|rotate|top|left|right|bottom|inset|width|height|margin|padding|grid|flex|gap|row-gap|column-gap)/;
   const movesCard = (t: Element) => {
     for (const card of panes.keys()) if (t === card || t.contains(card)) return true;
     return false;
