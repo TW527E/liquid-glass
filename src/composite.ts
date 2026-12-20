@@ -344,6 +344,8 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number, b
 interface Layer {
   wrap: HTMLElement;
   track: HTMLElement;
+  /** Carries the drift; cropped to the strip the card can see (see cropDrift). */
+  crop: HTMLElement;
   img: HTMLImageElement;
   map: HTMLImageElement;
   view: HTMLElement;
@@ -460,6 +462,9 @@ export function placeComposite(pane: Pane, layer: HTMLElement, rect: DOMRectRead
     track.style.translate = !inverse ? "none" : shift
       ? `${bgX}px calc(${bgY + currentShift()}px - var(--lg-shift, 0px))` : `${bgX}px ${bgY}px`;
   }
+  // A vertical scroll only moves the copy up and down, so each card sees one column of it.
+  const horizontal = selfX || sources.some((s) => !s.vertical);
+  for (const { crop } of [frost, sharp]) cropDrift(crop, inverse && !horizontal ? box.width : 0, -bgX, width);
   for (const anim of pane.anims) anim.cancel();
   pane.anims = [];
   if (!inverse) return false;
@@ -502,6 +507,31 @@ export function placeComposite(pane: Pane, layer: HTMLElement, rect: DOMRectRead
   return true;
 }
 
+/**
+ * The drifting image is a GPU layer as large as itself: the whole background, 8% larger, for
+ * every copy in every card. On a 2x screen that is ~20 MB each, and a page of cards outgrew
+ * Chrome's tile memory on macOS ("some content may not draw": cards blinked empty). Crop the
+ * drifting layer to the column the card can see, from x0 to x0 + w in the track's coordinates,
+ * plus the drift's reach. The keyframes match lg-drift in px about the image centre, so the
+ * copy still lines up with the background. trackWidth 0 restores the full image.
+ */
+function cropDrift(crop: HTMLElement, trackWidth: number, x0: number, w: number) {
+  const iw = trackWidth * 1.08;
+  // lg-drift scales up to 1.09 about the centre and shifts 1.2% of the image: up to ~6.3% of it
+  const reach = iw * 0.07;
+  const left = Math.max(0, Math.floor(x0 + trackWidth * 0.04 - reach));
+  const right = Math.min(iw, Math.ceil(x0 + w + trackWidth * 0.04 + reach));
+  if (!trackWidth || right - left > iw * 0.85) {
+    for (const p of ["left", "width", "--lg-ix", "--lg-iw", "--lg-ox"]) crop.style.removeProperty(p);
+    return;
+  }
+  crop.style.left = `calc(-4% + ${left}px)`;
+  crop.style.width = `${right - left}px`;
+  crop.style.setProperty("--lg-ix", `${-left}px`);
+  crop.style.setProperty("--lg-iw", `${iw}px`);
+  crop.style.setProperty("--lg-ox", `${iw / 2 - left}px`);
+}
+
 /** Resolves once an image URL is decoded (or failed: never block the swap on an error). */
 function decoded(url: string): Promise<void> {
   const img = new Image();
@@ -520,16 +550,19 @@ function makeLayer(kind: "frost" | "sharp"): Layer {
   img.className = "lg-frost__img";
   img.alt = "";
   img.decoding = "async";
+  const crop = document.createElement("div");
+  crop.className = "lg-cg__crop";
+  crop.append(img);
   const fade = document.createElement("div");
   fade.className = "lg-frost__fade";
-  fade.append(img);
+  fade.append(crop);
   track.append(fade);
   view.append(track);
   const map = document.createElement("img");
   map.className = "lg-cg__map";
   map.alt = "";
   wrap.append(view, map);
-  return { wrap, track, img, map, view };
+  return { wrap, track, crop, img, map, view };
 }
 
 export interface GlassComposite {
@@ -748,7 +781,7 @@ export function initComposite(
 
   /** Line the copies' drift up with the background's (only possible once they are displayed). */
   const syncPane = (pane: Pane) => {
-    for (const layer of [pane.frost, pane.sharp]) syncDrift(bgImg, layer.img);
+    for (const layer of [pane.frost, pane.sharp]) syncDrift(bgImg, layer.crop);
   };
 
   const shape = (pane: Pane) => {
@@ -838,11 +871,11 @@ export function initComposite(
         [pane.sharp, src, true],
       ];
       for (const [layer, href, isSharp] of pairs) {
-        layer.img.parentElement!.classList.toggle("is-loaded", loaded);
+        layer.crop.parentElement!.classList.toggle("is-loaded", loaded);
         if (isSharp) applyImagePolicy(layer.img, bgImg, href);
         else layer.img.removeAttribute("crossorigin");
         if (layer.img.getAttribute("src") === href) continue;
-        layer.img.onload = () => syncDrift(bgImg, layer.img);
+        layer.img.onload = () => syncDrift(bgImg, layer.crop);
         layer.img.src = href;
       }
     }
@@ -906,7 +939,7 @@ export function initComposite(
   // Only motion that can move a card matters: a transition on the card itself or on one of its
   // ancestors, of a property that changes geometry. Colour, opacity, the cursor and links inside
   // cards ended transitions constantly, and every re-place restarts all scroll animations.
-  const GEOMETRY = /^(transform|translate|scale|rotate|top|left|right|bottom|inset|width|height|margin|padding|grid|flex)/;
+  const GEOMETRY = /^(transform|translate|scale|rotate|top|left|right|bottom|inset|width|height|margin|padding|grid|flex|gap|row-gap|column-gap)/;
   const movesCard = (t: Element) => {
     for (const card of panes.keys()) if (t === card || t.contains(card)) return true;
     return false;

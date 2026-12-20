@@ -40,8 +40,8 @@ export interface CursorOptions {
   /** Auto-fade idle dot after N ms without movement; 0 disables (default 3000 when hideNative, else 0). */
   idleHideMs?: number;
   /**
-   * Extra documents or closed shadow roots to hit-test (pointer events on closed shadows only
-   * expose the host). Defaults to the main document only.
+   * Extra shadow roots to hit-test, closed ones included (pointer events on closed shadows only
+   * expose the host). Defaults to the main document only; iframe documents are not supported.
    */
   roots?: (Document | ShadowRoot)[];
   /** Map the hit element to a snap target, rect-only geometry, or `null` to skip. */
@@ -111,12 +111,20 @@ function validateSelector(sel: string, name: string, scope: ParentNode = documen
   return sel;
 }
 
+/**
+ * The page's own document or a shadow root. Iframe documents are not supported: their pointer
+ * events, hit-testing and target rectangles all use the frame's own coordinates.
+ */
+function isRoot(root: unknown): root is Document | ShadowRoot {
+  return root === document || root instanceof ShadowRoot;
+}
+
 function validateRoots(roots: (Document | ShadowRoot)[] | undefined): (Document | ShadowRoot)[] {
   if (roots === undefined) return [];
   if (!Array.isArray(roots)) throw new TypeError("Invalid cursor roots option");
   for (const root of roots) {
-    if (root !== document && !(root instanceof ShadowRoot)) {
-      throw new TypeError("Invalid cursor roots entry");
+    if (!isRoot(root)) {
+      throw new TypeError("Cursor roots must be the page document or a ShadowRoot (iframe documents are not supported)");
     }
   }
   return roots;
@@ -197,6 +205,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
   if (topLayer) ring.setAttribute("popover", "manual");
 
   let snapRectOverride: DOMRectReadOnly | null = null;
+  let snapGeometry: { getBoundingClientRect(): DOMRectReadOnly } | null = null;
 
   let destroyed = false;
   let visible = false;
@@ -325,6 +334,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     targetRect = null;
     targetRectDirty = false;
     snapRectOverride = null;
+    snapGeometry = null;
     activeEffect = null;
     canMagnetizeTarget = false;
     ring.classList.remove("is-snapped", "is-wide", "is-lift");
@@ -358,7 +368,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     if (!target) return { x: px, y: py, w: dot, h: dot, r: dot / 2, s };
     if (!targetRect || targetRectDirty) {
       // Subtract our own magnetic shift so cached base rect never drifts with target.style.translate
-      const r = snapRectOverride ?? target.getBoundingClientRect();
+      const r = snapGeometry?.getBoundingClientRect() ?? target.getBoundingClientRect();
       const ox = Number.isFinite(lastMagX) ? lastMagX : 0;
       const oy = Number.isFinite(lastMagY) ? lastMagY : 0;
       targetRect = { left: r.left - ox, top: r.top - oy, width: r.width, height: r.height };
@@ -480,14 +490,6 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
         if (pierced) return pierced;
       }
     }
-    for (const root of extraRoots) {
-      if (root === document || !(root instanceof Document)) continue;
-      const el = root.elementFromPoint(x, y);
-      if (el instanceof Element) {
-        const pierced = pierceOpenShadow(el, x, y);
-        if (pierced) return pierced;
-      }
-    }
     return document.elementFromPoint(x, y);
   };
 
@@ -591,6 +593,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
 
     let snapEl: HTMLElement = hit;
     snapRectOverride = null;
+    snapGeometry = null;
     if (resolveFn && el) {
       const resolved = resolveFn(el);
       if (resolved === null) {
@@ -600,6 +603,7 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
         return;
       }
       if (isCursorGeometry(resolved)) {
+        snapGeometry = resolved;
         snapRectOverride = resolved.getBoundingClientRect();
       } else {
         const snap = resolved as Element;
@@ -861,8 +865,8 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
     },
     addRoot(root: Document | ShadowRoot) {
       if (destroyed) return;
-      if (root !== document && !(root instanceof ShadowRoot)) {
-        throw new TypeError("Invalid cursor root");
+      if (!isRoot(root)) {
+        throw new TypeError("Cursor roots must be the page document or a ShadowRoot (iframe documents are not supported)");
       }
       if (extraRootSet.has(root)) return;
       validateSelector(selector, "selector", root instanceof ShadowRoot ? root : root);
@@ -877,6 +881,11 @@ export function initCursor(options: CursorOptions = {}): CursorHandle {
       if (i >= 0) extraRoots.splice(i, 1);
       extraRootSet.delete(root);
       unbindRoot(root);
+      // MutationObserver has no per-target unobserve: rebuild it without the removed root.
+      topLayerObserver.disconnect();
+      topLayerObserver.observe(document.documentElement, observerOpts);
+      for (const r of extraRoots) topLayerObserver.observe(r instanceof ShadowRoot ? r : r.documentElement, observerOpts);
+      if (topLayer && ring.parentElement) topLayerObserver.observe(ring.parentElement, { childList: true });
     },
     setHideNative(hide: boolean) {
       if (destroyed) return;

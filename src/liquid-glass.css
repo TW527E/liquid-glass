@@ -349,6 +349,37 @@ html.lg-overscroll body {
   will-change: transform;
 }
 
+/* composite.ts: the copy's drift runs on a crop as wide as the card can see (cropDrift), so
+   the GPU layer is a column, not the whole background. Unset, it is the image's own box. */
+.lg-cg__crop {
+  position: absolute;
+  inset: -4%;
+  width: 108%;
+  height: 108%;
+  overflow: hidden;
+  transform-origin: var(--lg-ox, 50%) 50%;
+  animation: lg-drift-crop 50s steps(150) infinite alternate;
+  will-change: transform;
+}
+
+.lg-cg__crop > .lg-frost__img {
+  inset: 0 auto auto var(--lg-ix, 0px);
+  width: var(--lg-iw, 100%);
+  height: 100%;
+  animation: none;
+  will-change: auto;
+}
+
+/* lg-drift with its shifts in the image's own px, so a narrower crop moves the same */
+@keyframes lg-drift-crop {
+  from {
+    transform: scale(1.02) translate3d(calc(var(--lg-iw, 100%) * -0.012), -0.6%, 0);
+  }
+  to {
+    transform: scale(1.09) translate3d(calc(var(--lg-iw, 100%) * 0.012), 0.9%, 0);
+  }
+}
+
 /* gl.ts: the frost's one composited layer, sized and drifted by script (see Pane) */
 .lg-frost__drift {
   position: absolute;
@@ -506,6 +537,7 @@ html.lg-overscroll body {
 
   .lg-bg__img,
   .lg-frost__img,
+  .lg-cg__crop,
   .lg-refract__img {
     animation: none;
   }
@@ -749,7 +781,9 @@ html.lg-cursor-hidden [data-lg-cursor="native"] * {
 }
 
 /* Lite mode: drop backdrop-filter on the pointer so hideNative stays fast on weak GPUs */
-.lg-lite .lg-cursor {
+.lg-lite .lg-cursor,
+.lg-lite .lg-cursor.is-text,
+.lg-lite .lg-cursor.is-settling:not(.is-snapped):not(.is-text) {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }

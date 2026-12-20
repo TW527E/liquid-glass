@@ -34,7 +34,7 @@ With `hideNative: true` the OS cursor is hidden only while the replacement is vi
 | `parallax` | `number` | `0.2` | Share of the pointer's movement passed to a snapped control. |
 | `maxShift` | `number` | `8` | Largest shift in px. |
 | `idleHideMs` | `number` | `3000` with `hideNative`, else `0` | Fade the idle dot after this many ms (`0` never). |
-| `roots` | `(Document \| ShadowRoot)[]` | `[document]` | Extra roots to hit-test, closed shadow roots included. |
+| `roots` | `(Document \| ShadowRoot)[]` | `[document]` | Extra shadow roots to hit-test, closed ones included. Iframe documents are not supported. |
 | `resolve` | `(hit) => Element \| rect \| null` | — | Map a hit to the element (or rectangle) to snap to, or `null` to ignore it. |
 | `variant` | `(target) => string \| undefined` | — | Set `data-lg-variant` on the ring for host styling, such as `nav` or `slider`. |
 | `tone` | `(el) => "light" \| "dark" \| undefined` | from `color` | Ring palette under the pointer. |

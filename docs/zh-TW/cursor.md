@@ -34,7 +34,7 @@ const pointer = initCursor({ defaultEffect: "highlight" }); // 不建立玻璃�
 | `parallax` | `number` | `0.2` | 吸附中的控制項跟著游標移動的比例。 |
 | `maxShift` | `number` | `8` | 最大位移，單位 px。 |
 | `idleHideMs` | `number` | 有 `hideNative` 時 `3000`，否則 `0` | 閒置多少 ms 後淡出圓點（`0` 表示不淡出）。 |
-| `roots` | `(Document \| ShadowRoot)[]` | `[document]` | 額外要做命中測試的 root，封閉的 shadow root 也可以。 |
+| `roots` | `(Document \| ShadowRoot)[]` | `[document]` | 額外要做命中測試的 shadow root，封閉的也可以。不支援 iframe 的 document。 |
 | `resolve` | `(hit) => Element \| rect \| null` | — | 把命中的元素對應到要吸附的元素（或矩形），回傳 `null` 則忽略。 |
 | `variant` | `(target) => string \| undefined` | — | 在游標外框設定 `data-lg-variant`，方便網站自己調樣式，例如 `nav` 或 `slider`。 |
 | `tone` | `(el) => "light" \| "dark" \| undefined` | 依 `color` 推斷 | 游標底下要用哪一組配色。 |
