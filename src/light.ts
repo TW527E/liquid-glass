@@ -82,13 +82,25 @@ export function initPointerLight(cards: Set<HTMLElement>): PointerLight {
   const place = (card: HTMLElement, s: Spots) => {
     const shown = card.hasAttribute("data-refract-ready") && !card.hasAttribute("data-lg-lite") && !card.hasAttribute("data-lg-far");
     const box = shown ? card.querySelector<HTMLElement>(":scope > .lg-refract--composite") : null;
-    const host = box ?? card;
-    if (s.sheen.parentElement !== host) {
-      if (box) box.append(s.sheen);
-      else card.prepend(s.sheen);
+    if (box) {
+      if (s.sheen.parentElement !== box) box.append(s.sheen);
+    } else {
+      // Over a configured surface's own layer (same z-index, so it goes after it)
+      const surface = card.querySelector<HTMLElement>(":scope > .lg-surface");
+      if (surface) {
+        if (s.sheen.previousElementSibling !== surface) surface.after(s.sheen);
+      } else if (s.sheen.parentElement !== card) card.prepend(s.sheen);
     }
     if (s.rim.parentElement !== card) card.prepend(s.rim);
   };
+  // A lit card switching mode (lite, far, refraction ready, box rebuilt) moves its sheen at
+  // once, not at the next pointer move: the old host may be hidden or gone.
+  const modes = new MutationObserver((records) => {
+    for (const { target } of records) {
+      const s = spots.get(target as HTMLElement);
+      if (s?.shown) place(target as HTMLElement, s);
+    }
+  });
   const show = (s: Spots, on: boolean) => {
     if (s.shown === on) return;
     s.shown = on;
@@ -116,6 +128,7 @@ export function initPointerLight(cards: Set<HTMLElement>): PointerLight {
       if (!s) {
         s = { sheen: spot("sheen"), rim: spot("rim"), shown: false, x: NaN, y: NaN };
         spots.set(card, s);
+        modes.observe(card, { attributes: true, attributeFilter: ["data-refract-ready", "data-lg-lite", "data-lg-far"], childList: true });
       }
       place(card, s);
       show(s, true);
@@ -198,6 +211,7 @@ export function initPointerLight(cards: Set<HTMLElement>): PointerLight {
       reduce.removeEventListener("change", schedule);
       window.removeEventListener("pointermove", onPointerMove);
       fine.removeEventListener("change", onFineChange);
+      modes.disconnect();
       for (const card of [...spots.keys()]) drop(card);
       cards.clear();
     },
