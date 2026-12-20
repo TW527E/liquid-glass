@@ -12,9 +12,11 @@
 // frames per second of scrolling). Instead it is an ordinary <img> placed right of the card
 // inside the filtered element, and feOffset brings it under the card: one decoded texture, cheap.
 //
-// The sharp copy is masked to the band (clearer towards the edge), and the specular highlight is
-// a static image added on top (plus-lighter). Map, mask and highlight are drawn once per card
-// size. Same optics as the WebGL rim shader (see optics.ts), so both paths look alike.
+// The sharp copy is masked to the band (clearer towards the edge) inside its own filter: the
+// band's alpha rides in the map's blue channel. A CSS mask on the filtered element would make
+// Chromium keep one more full-size surface per card, enough to overrun the tile memory of a
+// Retina Mac (cards blink empty). The specular highlight is a static image added on top
+// (plus-lighter). Map and highlight are drawn once per card size. Same optics as the WebGL rim shader (see optics.ts), so both paths look alike.
 
 import { bakeFrostChecked, type Background } from "./gl";
 import { applyImagePolicy } from "./background";
@@ -101,7 +103,11 @@ function buildFilter(w: number, saturate: boolean, strength: number): SVGFilterE
     filter.append(el("feColorMatrix", { in: `d${i}`, type: "matrix", values: keep[i], result: `c${i}` }));
   }
   filter.append(el("feComposite", { in: "c0", in2: "c1", operator: "arithmetic", k1: 0, k2: 1, k3: 1, k4: 0, result: "rg" }));
-  filter.append(el("feComposite", { in: "rg", in2: "c2", operator: "arithmetic", k1: 0, k2: 1, k3: 1, k4: 0 }));
+  filter.append(el("feComposite", { in: "rg", in2: "c2", operator: "arithmetic", k1: 0, k2: 1, k3: 1, k4: 0, result: "rgb" }));
+  // Keep only the band: its share of the sharp copy is the map's blue channel. The map's right
+  // half is empty after the offset, so the copy of the map itself is cut away too.
+  filter.append(el("feColorMatrix", { in: "map", type: "matrix", values: "0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 1 0 0", result: "band" }));
+  filter.append(el("feComposite", { in: "rgb", in2: "band", operator: "in" }));
   return filter;
 }
 
@@ -121,7 +127,7 @@ const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const packRGBA = LITTLE_ENDIAN
   ? (r: number, g: number, b: number, a: number) => ((a << 24) | (b << 16) | (g << 8) | r) >>> 0
   : (r: number, g: number, b: number, a: number) => ((r << 24) | (g << 16) | (b << 8) | a) >>> 0;
-const NEUTRAL_MAP_U32 = packRGBA(128, 128, 128, 255);
+const NEUTRAL_MAP_U32 = packRGBA(128, 128, 0, 255);
 const LIGHT_X = Math.cos((LIGHT_ANGLE * Math.PI) / 180);
 const LIGHT_Y = Math.sin((LIGHT_ANGLE * Math.PI) / 180);
 
@@ -140,24 +146,21 @@ function encodePngBlobUrl(data: ImageData): Promise<string> {
 
 interface Statics {
   map: string;
-  mask: string;
   spec: string;
 }
 
 /**
- * Displacement map (R, G: 128 = still), band mask (alpha = share of the sharp copy) and
+ * Displacement map (R, G: 128 = still; B = the sharp copy's share, the band mask) and
  * specular highlight for a w × h card. Uses Uint32Array fills for straight edges when opposite
  * bands do not overlap (exact same math as per-pixel SDF, bit-identical output across all sizes)
- * and encodes the 3 PNGs in parallel with clean partial-failure recovery.
+ * and encodes the 2 PNGs in parallel with clean partial-failure recovery.
  */
 async function paintStatics(w: number, h: number, radius: number, dpr: number, bandWidth: number): Promise<Statics | null> {
   const W = Math.max(1, Math.round(w * dpr));
   const H = Math.max(1, Math.round(h * dpr));
   const map = new ImageData(W, H);
-  const mask = new ImageData(W, H);
   const spec = new ImageData(W, H);
   const map32 = new Uint32Array(map.data.buffer);
-  const mask32 = new Uint32Array(mask.data.buffer);
   const spec32 = new Uint32Array(spec.data.buffer);
   map32.fill(NEUTRAL_MAP_U32);
 
@@ -172,7 +175,7 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number, b
   const invSpecW = 1 / SPECULAR_WIDTH;
   const invSpecGlow = 1 / (SPECULAR_WIDTH * 5);
 
-  const computePixel = (depth: number, nx: number, ny: number): [number, number, number] => {
+  const computePixel = (depth: number, nx: number, ny: number): [number, number] => {
     const d = depth > 0 ? depth : 0;
     const k = BEND[Math.round(d * invBand * 512)];
     const r = Math.round(128 - nx * k * 127);
@@ -186,7 +189,7 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number, b
     const facing = nx * LIGHT_X + ny * LIGHT_Y;
     const shade = 0.12 + 0.88 * (facing > 0 ? facing : -0.4 * facing);
     const sa = Math.round((rim * shade < 1 ? rim * shade : 1) * 255);
-    return [packRGBA(r, g, 128, 255), packRGBA(0, 0, 0, ma), packRGBA(255, 255, 255, sa)];
+    return [packRGBA(r, g, ma, 255), packRGBA(255, 255, 255, sa)];
   };
 
   const paintPoint = (py: number, px: number) => {
@@ -212,10 +215,9 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number, b
     const idx = py * W + px;
     const d = depth > 0 ? depth : 0;
     const k = BEND[Math.round(d * invBand * 512)];
-    map32[idx] = packRGBA(Math.round(128 - nx * k * 127), Math.round(128 - ny * k * 127), 128, 255);
     const t = d * invBand;
     const ss = t >= 1 ? 1 : t * t * (3 - 2 * t);
-    mask32[idx] = packRGBA(0, 0, 0, Math.round(EDGE * (1 - ss) * 255));
+    map32[idx] = packRGBA(Math.round(128 - nx * k * 127), Math.round(128 - ny * k * 127), Math.round(EDGE * (1 - ss) * 255), 255);
     const crisp = d < SPECULAR_WIDTH ? 1 - d * invSpecW : 0;
     const glow = d < SPECULAR_WIDTH * 5 ? 1 - d * invSpecGlow : 0;
     const rim = SPECULAR * (crisp * crisp + 0.3 * glow * glow);
@@ -254,9 +256,8 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number, b
         const depth = halfH - ay;
         if (depth < bandWidth) {
           const ny = y < 0 ? -1 : 1;
-          const [mv, mkv, sv] = computePixel(depth, 0, ny);
+          const [mv, sv] = computePixel(depth, 0, ny);
           map32.fill(mv, rowOff + midXStart, rowOff + midXEnd);
-          mask32.fill(mkv, rowOff + midXStart, rowOff + midXEnd);
           spec32.fill(sv, rowOff + midXStart, rowOff + midXEnd);
         }
         for (let px = 0; px < midXStart; px++) paintPoint(py, px);
@@ -277,36 +278,30 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number, b
         const straightEnd = Math.min(botStart, H - cornerMargin);
         if (straightEnd > straightStart && leftBand > 0) {
           const lMap = new Uint32Array(leftBand).fill(NEUTRAL_MAP_U32);
-          const lMask = new Uint32Array(leftBand);
           const lSpec = new Uint32Array(leftBand);
           for (let px = 0; px < leftBand; px++) {
             const depth = (px + 0.5) * invDpr;
             if (depth >= bandWidth) continue;
-            const [mv, mkv, sv] = computePixel(depth, -1, 0);
+            const [mv, sv] = computePixel(depth, -1, 0);
             lMap[px] = mv;
-            lMask[px] = mkv;
             lSpec[px] = sv;
           }
           const rMap = new Uint32Array(rightLen).fill(NEUTRAL_MAP_U32);
-          const rMask = new Uint32Array(rightLen);
           const rSpec = new Uint32Array(rightLen);
           for (let j = 0; j < rightLen; j++) {
             const px = rightStart + j;
             const depth = w - (px + 0.5) * invDpr;
             if (depth >= bandWidth) continue;
-            const [mv, mkv, sv] = computePixel(depth, 1, 0);
+            const [mv, sv] = computePixel(depth, 1, 0);
             rMap[j] = mv;
-            rMask[j] = mkv;
             rSpec[j] = sv;
           }
           for (let py = straightStart; py < straightEnd; py++) {
             const rowOff = py * W;
             map32.set(lMap, rowOff);
-            mask32.set(lMask, rowOff);
             spec32.set(lSpec, rowOff);
             if (rightLen > 0) {
               map32.set(rMap, rowOff + rightStart);
-              mask32.set(rMask, rowOff + rightStart);
               spec32.set(rSpec, rowOff + rightStart);
             }
           }
@@ -330,7 +325,6 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number, b
 
   const settled = await Promise.allSettled([
     encodePngBlobUrl(map),
-    encodePngBlobUrl(mask),
     encodePngBlobUrl(spec),
   ]);
   const urls = settled.map((r) => (r.status === "fulfilled" ? r.value : ""));
@@ -338,7 +332,7 @@ async function paintStatics(w: number, h: number, radius: number, dpr: number, b
     for (const u of urls) if (u) URL.revokeObjectURL(u);
     return null;
   }
-  return { map: urls[0], mask: urls[1], spec: urls[2] };
+  return { map: urls[0], spec: urls[1] };
 }
 
 interface Layer {
@@ -729,7 +723,6 @@ export function createCompositePool() {
         layer.map.src = statics.map;
         layer.wrap.style.filter = `url(#${filter.id})`;
       }
-      pane.sharp.wrap.style.maskImage = `url(${statics.mask})`;
       pane.spec.style.backgroundImage = `url(${statics.spec})`;
       pane.box.style.clipPath = `inset(0 round ${radius}px)`;
       ready(true);
@@ -921,7 +914,8 @@ export function initComposite(
   // that outgrows the browser's GPU memory, and Chromium then drops and repaints the cards' text
   // (it flickers away). Cards more than a quarter screen away are marked far: liquid-glass.css hides
   // their layers and lets the browser's backdrop blur stand in until they come close.
-  // Half a screen: a quick flick still finds the layers back (and raster) before the card shows.
+  // A quarter screen: half a screen still overran a Retina Mac with a dozen cards on screen. A
+  // flick faster than that shows the blur stand-in for a frame, which looks nearly the same.
   const far = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       const card = entry.target as HTMLElement;
@@ -932,7 +926,7 @@ export function initComposite(
       // Shown again: its drift restarted while hidden. Line it up before this frame paints.
       if (wasFar && entry.isIntersecting) syncPane(pane);
     }
-  }, { rootMargin: "50% 0px" });
+  }, { rootMargin: "25% 0px" });
   window.addEventListener("resize", schedule, { passive: true });
   document.fonts?.ready.then(schedule);
   // Entrance animations and transitions move cards with transforms; re-place once they end
