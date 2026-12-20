@@ -148,6 +148,13 @@ export function initPerf(
   const frame = (time: number) => {
     raf = 0;
     if (!measuring()) return;
+    // A hidden page (another tab, a locked screen) gets throttled frames that say nothing about
+    // the device: start over once it shows again.
+    if (document.visibilityState !== "visible") {
+      frames = [];
+      last = 0;
+      return;
+    }
     if (last) {
       const d = time - last;
       if (d > STALL_MS) {
@@ -190,10 +197,15 @@ export function initPerf(
   const onPointerMove = (e: PointerEvent) => {
     if (e.pointerType === "mouse") wake();
   };
+  const onVisibility = () => {
+    frames = [];
+    last = 0;
+  };
 
   if (options) {
     window.addEventListener("scroll", wake, { passive: true, capture: true });
     window.addEventListener("pointermove", onPointerMove, { passive: true });
+    document.addEventListener("visibilitychange", onVisibility);
   }
 
   return {
@@ -213,6 +225,7 @@ export function initPerf(
       cancelAnimationFrame(raf);
       window.removeEventListener("scroll", wake, true);
       window.removeEventListener("pointermove", onPointerMove);
+      document.removeEventListener("visibilitychange", onVisibility);
     },
   };
 }

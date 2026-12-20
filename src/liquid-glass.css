@@ -450,14 +450,6 @@ html.lg-overscroll body {
   display: none;
 }
 
-/* The sharp copy only shows in the band (mask drawn by composite.ts) */
-.lg-cg__sharp {
-  -webkit-mask-size: 50% 100%;
-  mask-size: 50% 100%;
-  -webkit-mask-repeat: no-repeat;
-  mask-repeat: no-repeat;
-}
-
 .lg-cg__scrim {
   position: absolute;
   inset: 0;

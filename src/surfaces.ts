@@ -105,7 +105,7 @@ function wallpaperPane(pool: CompositePool, el: HTMLElement, layer: HTMLElement)
   layer.append(box);
   const pane = pool.create(el, box);
   for (const { wrap, view, track, map } of [pane.frost, pane.sharp]) {
-    wrap.style.cssText = "position:absolute;inset:0 auto 0 0;width:200%;mask-size:50% 100%;mask-repeat:no-repeat";
+    wrap.style.cssText = "position:absolute;inset:0 auto 0 0;width:200%";
     view.style.cssText = "position:absolute;inset:0 50% 0 0;overflow:hidden";
     track.replaceChildren();
     track.style.cssText = "position:absolute;will-change:auto;background:transparent no-repeat fixed";
