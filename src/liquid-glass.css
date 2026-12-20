@@ -5,22 +5,6 @@
  * follow prefers-color-scheme, with <html data-theme="light|dark"> forcing either.
  */
 
-/*
- * The light's position inside each card (light.ts writes it on every .lg-glass).
- * Not inherited: a change restyles the card alone, not everything inside it.
- */
-@property --mx {
-  syntax: "<length-percentage>";
-  inherits: false;
-  initial-value: 30%;
-}
-
-@property --my {
-  syntax: "<length-percentage>";
-  inherits: false;
-  initial-value: 12%;
-}
-
 :where(:root) {
   --lg-page: #dfe7f2;
   --lg-scrim: rgb(255 255 255 / 0.06);
@@ -202,14 +186,7 @@ html.lg-overscroll body {
   --lg-tint-base: var(--lg-glass-clear);
 }
 
-/* The highlights live on ::before / ::after and take the light's position from the card */
-.lg-glass::before,
-.lg-glass::after {
-  --mx: inherit;
-  --my: inherit;
-}
-
-/* Rim highlight: a bright edge following the light, over a stroke lit from above */
+/* The edge stroke, lit from above. The light's highlights are the spots below. */
 .lg-glass::before {
   content: "";
   position: absolute;
@@ -218,9 +195,7 @@ html.lg-overscroll body {
   border-radius: inherit;
   padding: 1.5px;
   pointer-events: none;
-  background:
-    radial-gradient(260px circle at var(--mx) var(--my), var(--lg-rim), transparent 70%),
-    linear-gradient(160deg, var(--lg-edge), var(--lg-edge-dim) 38%, var(--lg-edge-dim) 62%, var(--lg-edge));
+  background: linear-gradient(160deg, var(--lg-edge), var(--lg-edge-dim) 38%, var(--lg-edge-dim) 62%, var(--lg-edge));
   -webkit-mask:
     linear-gradient(#000 0 0) content-box,
     linear-gradient(#000 0 0);
@@ -230,15 +205,59 @@ html.lg-overscroll body {
     linear-gradient(#000 0 0);
 }
 
-/* Surface sheen */
-.lg-glass::after {
-  content: "";
+/* The light (light.ts): on the cards nearest it, a sheen under the content (in the refraction
+   box when there is one) and a bright rim over the edge. Each spot is its own layer and only
+   moves, so the pointer repaints nothing. */
+.lg-light {
   position: absolute;
   inset: 0;
-  z-index: -1;
   border-radius: inherit;
+  overflow: hidden;
   pointer-events: none;
-  background: radial-gradient(520px circle at var(--mx) var(--my), var(--lg-sheen), transparent 65%);
+}
+
+.lg-light[hidden] {
+  display: none;
+}
+
+.lg-light > span {
+  position: absolute;
+  top: 0;
+  left: 0;
+  will-change: transform;
+}
+
+.lg-light--sheen {
+  z-index: -1;
+}
+
+/* In the box: over the card colour the box lays on top of its copies */
+.lg-refract > .lg-light--sheen {
+  z-index: 1;
+}
+
+.lg-light--sheen > span {
+  width: 676px;
+  height: 676px;
+  background: radial-gradient(closest-side, var(--lg-sheen), transparent);
+}
+
+.lg-light--rim {
+  z-index: 1;
+  padding: 1.5px;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+}
+
+.lg-light--rim > span {
+  width: 364px;
+  height: 364px;
+  background: radial-gradient(closest-side, var(--lg-rim), transparent);
 }
 
 /* ---------- Refraction (data-refract-ready is set once a card's layers exist) ---------- */
@@ -543,7 +562,7 @@ html.lg-overscroll body {
 }
 
 .lg-glass[data-lg-highlight="off"]::before,
-.lg-glass[data-lg-highlight="off"]::after,
+.lg-glass[data-lg-highlight="off"] > .lg-light,
 [data-lg-moving] > .lg-refract > .lg-cg__sharp,
 [data-lg-moving] > .lg-refract > .lg-cg__spec {
   opacity: 0;
@@ -556,7 +575,7 @@ html.lg-overscroll body {
     backdrop-filter: none;
   }
 
-  .lg-glass:not([data-lg-reduced="ignore"])::after,
+  .lg-glass:not([data-lg-reduced="ignore"]) > .lg-light--sheen,
   .lg-glass:not([data-lg-reduced="ignore"]) > .lg-refract {
     display: none !important;
   }
@@ -575,7 +594,7 @@ html.lg-overscroll body {
     backdrop-filter: none;
   }
 
-  .lg-glass::after,
+  .lg-glass > .lg-light,
   .lg-glass > .lg-refract {
     display: none !important;
   }
