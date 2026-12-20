@@ -70,6 +70,8 @@ Tokens live in `:where(:root)`, so any rule of yours overrides them. Light and d
 
 On `<html>`: `lg-liquid` while a refraction path is active, plus `lg-liquid--composite`, `lg-liquid--gl`, `lg-liquid--backdrop` or `lg-liquid--mirror`; `lg-lite` in lite mode; `lg-fade-rim` and `lg-scrolling` while WebGL rims fade; `lg-cursor-hidden` while the OS cursor is hidden. They are exported as `CLS`, for styling that depends on the path (a stronger text shadow in lite mode, say).
 
+On cards: the pointer light lives in two spans, `.lg-light--sheen` (under the content, or in the refraction box) and `.lg-light--rim` (over the edge). Only the two cards nearest the pointer show them; they slide by `transform`, so moving the pointer repaints nothing. `::before` on `.lg-glass` is the static edge stroke. `--mx` / `--my` are no longer set.
+
 ## Custom shapes
 
 For designs beyond the components:

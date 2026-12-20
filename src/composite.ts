@@ -340,7 +340,8 @@ interface Layer {
   track: HTMLElement;
   /** Carries the drift; cropped to the strip the card can see (see cropDrift). */
   crop: HTMLElement;
-  img: HTMLImageElement;
+  /** The sharp copy's image; the frost's is a canvas (see makeLayer). */
+  img: HTMLImageElement | HTMLCanvasElement;
   map: HTMLImageElement;
   view: HTMLElement;
 }
@@ -540,10 +541,18 @@ function makeLayer(kind: "frost" | "sharp"): Layer {
   view.className = "lg-cg__view";
   const track = document.createElement("div");
   track.className = "lg-cg__track";
-  const img = document.createElement("img");
+  // The frost is drawn on a canvas at the baked frost's own small size. As an <img> the browser
+  // painted it into tiles at full screen resolution, two copies per card with the sharp one,
+  // which overran Chrome's tile memory on a Retina Mac: cards blinked empty, frames dropped.
+  // A canvas is one small texture, and the frost is blurred, so its size does not show.
+  let img: HTMLImageElement | HTMLCanvasElement;
+  if (kind === "frost") img = document.createElement("canvas");
+  else {
+    img = document.createElement("img");
+    img.alt = "";
+    img.decoding = "async";
+  }
   img.className = "lg-frost__img";
-  img.alt = "";
-  img.decoding = "async";
   const crop = document.createElement("div");
   crop.className = "lg-cg__crop";
   crop.append(img);
@@ -756,7 +765,7 @@ export function initComposite(
 ): GlassComposite {
   const { img: bgImg, root: bgRoot, scrim: bgScrim } = bg;
   const panes = new Map<HTMLElement, Pane>();
-  const frostUrls = new Map<number, string>();
+  const frostBakes = new Map<number, HTMLCanvasElement>();
   let frostFor = "";
   let frostGen = 0;
   let taintedFor = "";
@@ -816,8 +825,7 @@ export function initComposite(
       frostFor = key;
       frostGen++;
       taintedFor = "";
-      for (const url of frostUrls.values()) if (url) URL.revokeObjectURL(url);
-      frostUrls.clear();
+      frostBakes.clear();
     }
     if (taintedFor === key) {
       for (const pane of panes.values()) delete pane.card.dataset.refractReady;
@@ -828,9 +836,9 @@ export function initComposite(
     for (const pane of panes.values()) {
       const rawBlur = Math.round(parseFloat(getComputedStyle(pane.card).getPropertyValue("--lg-blur")) || 0);
       const blur = Math.min(Math.max(rawBlur, 0), MAX_BLUR_PX);
-      let url = frostUrls.get(blur);
-      if (url === undefined) {
-        if (frostUrls.size >= MAX_BLUR_VARIANTS) {
+      let frost = frostBakes.get(blur);
+      if (!frost) {
+        if (frostBakes.size >= MAX_BLUR_VARIANTS) {
           delete pane.card.dataset.refractReady;
           failure(pane.card, "composite-budget");
           continue;
@@ -846,31 +854,25 @@ export function initComposite(
           } else failure(pane.card, "composite-unfit");
           return;
         }
-        frostUrls.set(blur, "");
-        res.canvas.toBlob(
-          (blob) => {
-            if (!blob || destroyed || frostGen !== gen) return;
-            frostUrls.set(blur, URL.createObjectURL(blob));
-            images();
-          },
-          res.transparent ? "image/png" : "image/jpeg",
-          0.92,
-        );
-        continue;
+        frost = res.canvas;
+        frostBakes.set(blur, frost);
       }
-      if (!url) continue;
-      const pairs: [Layer, string, boolean][] = [
-        [pane.frost, url, false],
-        [pane.sharp, src, true],
-      ];
-      for (const [layer, href, isSharp] of pairs) {
-        layer.crop.parentElement!.classList.toggle("is-loaded", loaded);
-        if (isSharp) applyImagePolicy(layer.img, bgImg, href);
-        else layer.img.removeAttribute("crossorigin");
-        if (layer.img.getAttribute("src") === href) continue;
-        layer.img.onload = () => syncDrift(bgImg, layer.crop);
-        layer.img.src = href;
+      pane.frost.crop.parentElement!.classList.toggle("is-loaded", loaded);
+      pane.sharp.crop.parentElement!.classList.toggle("is-loaded", loaded);
+      const canvas = pane.frost.img as HTMLCanvasElement;
+      const drawn = `${gen}:${blur}`;
+      if (canvas.dataset.frost !== drawn) {
+        canvas.width = frost.width;
+        canvas.height = frost.height;
+        canvas.getContext("2d")?.drawImage(frost, 0, 0);
+        canvas.dataset.frost = drawn;
+        syncDrift(bgImg, pane.frost.crop);
       }
+      const img = pane.sharp.img as HTMLImageElement;
+      applyImagePolicy(img, bgImg, src);
+      if (img.getAttribute("src") === src) continue;
+      img.onload = () => syncDrift(bgImg, pane.sharp.crop);
+      img.src = src;
     }
   };
 
@@ -1002,7 +1004,7 @@ export function initComposite(
     const pane = panes.get(card);
     if (!pane) return;
     delete card.dataset.refractReady;
-    pane.frost.img.onload = pane.sharp.img.onload = null;
+    (pane.sharp.img as HTMLImageElement).onload = null;
     pool.remove(pane);
     resize.unobserve(card);
     far.unobserve(card);
@@ -1062,8 +1064,7 @@ export function initComposite(
       bgImg.removeEventListener("load", onImgLoad);
       bgScrim.removeEventListener("transitionrun", scrims);
       for (const card of [...panes.keys()]) detach(card);
-      for (const url of frostUrls.values()) if (url) URL.revokeObjectURL(url);
-      frostUrls.clear();
+      frostBakes.clear();
       targets.clear();
     },
   };

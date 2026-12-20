@@ -70,6 +70,8 @@
 
 在 `<html>` 上：有折射路徑在運作時是 `lg-liquid`，再加上 `lg-liquid--composite`、`lg-liquid--gl`、`lg-liquid--backdrop` 或 `lg-liquid--mirror` 其中之一；輕量模式時是 `lg-lite`；WebGL 邊緣淡出期間是 `lg-fade-rim` 和 `lg-scrolling`；系統游標被隱藏時是 `lg-cursor-hidden`。這些名稱以 `CLS` 匯出，方便寫依路徑而不同的樣式（例如輕量模式下加重文字陰影）。
 
+在卡片上：滑鼠的光在兩個 span 裡，`.lg-light--sheen`（在內容下方，或在折射層裡）和 `.lg-light--rim`（在邊緣上方）。只有離滑鼠最近的兩張卡片會顯示，它們只用 `transform` 移動，所以移動滑鼠不會重畫任何東西。`.lg-glass` 的 `::before` 是不會動的邊框線。不再設定 `--mx` / `--my`。
+
 ## 自訂造型
 
 超出內建元件的設計：
